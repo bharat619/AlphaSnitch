@@ -79,12 +79,18 @@ class HoldingBar(Contract):
     reference: Text
 
 
+class EarningsExitEvent(Contract):
+    event_id: Text
+    event_date: date
+
+
 class ExitCheck(Contract):
     state: Literal["CLEAR", "SCHEDULED", "DUE", "OVERDUE", "OBSERVED", "UNAVAILABLE", "DISABLED"]
     session: date | None = None
     deadline: AwareDatetime | None = None
     available_at: AwareDatetime | None = None
     evidence: tuple[Text, ...] = ()
+    earnings_event: EarningsExitEvent | None = None
     review: tuple[Text, ...] = ()
 
     @property
@@ -101,6 +107,7 @@ class LotAssessment(Contract):
     target: ExitCheck
     holding_period: ExitCheck
     earnings: ExitCheck
+    current_earnings_event: EarningsExitEvent | None = None
     thesis: ExitCheck
     stop_target_order_unknown: bool
     review: tuple[Text, ...]
@@ -276,16 +283,24 @@ def _earnings_deadline(
             )
         except (OverflowError, ValueError):
             prior = ()
+        event = EarningsExitEvent(event_id=event_id, event_date=day)
+        references = (event_id, *(source.coverage_reference for source in usable))
         if prior:
             return _deadline(
                 prior[-1],
                 ledger.as_of,
                 today,
                 available_at=max(available),
-                evidence=(event_id, *(source.coverage_reference for source in usable)),
+                evidence=references,
                 review=reasons,
-            )
-        reasons.append("PRE_EVENT_CALENDAR_UNAVAILABLE")
+            ).model_copy(update={"earnings_event": event})
+        return ExitCheck(
+            state="UNAVAILABLE",
+            available_at=max(available),
+            evidence=references,
+            earnings_event=event,
+            review=tuple(dict.fromkeys((*reasons, "PRE_EVENT_CALENDAR_UNAVAILABLE"))),
+        )
     if reasons:
         return _unavailable(*reasons)
     return ExitCheck(
@@ -295,12 +310,46 @@ def _earnings_deadline(
     )
 
 
-def _price_checks(ledger, plan, entry, entry_session, sessions, bars, prior):
+def _session_price_bars(ledger, session, options):
+    """Resolve records for each window and check the consistency of nested windows."""
+    windows = defaultdict(list)
+    for bar in options:
+        windows[bar.starts_at].append(bar)
+
+    usable, reasons = [], []
+    for start, records in sorted(windows.items()):
+        if ledger.position.reconciliation_required or any(
+            start < split.effective_at <= session.closes_at for split in ledger.splits
+        ):
+            reasons.append("PRICE_BASIS_UNRESOLVED")
+            continue
+        prices = {(r.bar.open, r.bar.high, r.bar.low, r.bar.close) for r in records}
+        if len(prices) != 1:
+            reasons.append("PRICE_BAR_CONFLICT")
+            continue
+        usable.append(min(records, key=lambda record: (record.available_at, record.reference)))
+
+    # Each window ends at the same close. A narrower window's extrema must
+    # fit within the wider window and both must have the same closing price.
+    if any(
+        not wide.bar.low <= narrow.bar.low <= narrow.bar.high <= wide.bar.high
+        or wide.bar.close != narrow.bar.close
+        for wide, narrow in zip(usable, usable[1:], strict=False)
+    ):
+        return (), tuple(dict.fromkeys((*reasons, "PRICE_BAR_CONFLICT")))
+    return usable, tuple(dict.fromkeys(reasons))
+
+
+def _price_checks(ledger, plan, entry, entry_session, sessions, bars):
     names = ("stop", "target", "thesis")
     disabled = ExitCheck(state="DISABLED")
     if plan is None or entry_session is None:
         reason = (
-            "FROZEN_ENTRY_PLAN_UNAVAILABLE" if plan is None else "ENTRY_REGULAR_SESSION_UNAVAILABLE"
+            "FROZEN_ENTRY_PLAN_UNAVAILABLE"
+            if plan is None
+            else "ENTRY_REGULAR_SESSION_UNAVAILABLE"
+            if sessions
+            else "HOLDING_CALENDAR_UNAVAILABLE"
         )
         unavailable = _unavailable(reason)
         return (
@@ -322,49 +371,50 @@ def _price_checks(ledger, plan, entry, entry_session, sessions, bars, prior):
             if session.opens_at <= bar.starts_at < session.closes_at
             and session.closes_at <= bar.available_at <= ledger.as_of
         ]
-        # Prefer the bar covering exactly the holding window of this session.
-        # A shorter post-fill window can independently prove a touch.
-        exact = [bar for bar in options if bar.starts_at == start]
-        post_entry = [bar for bar in options if bar.starts_at > start]
-        candidates = exact or post_entry or options
-        if len(candidates) != 1:
-            reason = "PRICE_BAR_CONFLICT" if candidates else "COMPLETED_PRICE_BAR_UNAVAILABLE"
-            for name in names:
-                review[name].append(f"{reason}:{session.session}")
+        usable, reasons = _session_price_bars(ledger, session, options)
+        if not options:
+            reasons = ("COMPLETED_PRICE_BAR_UNAVAILABLE",)
+        for name in names:
+            review[name].extend(f"{reason}:{session.session}" for reason in reasons)
+        if not usable:
             continue
-        bar = candidates[0]
-        if ledger.position.reconciliation_required or any(
-            bar.starts_at < split.effective_at <= session.closes_at for split in ledger.splits
-        ):
-            for name in names:
-                review[name].append(f"PRICE_BASIS_UNRESOLVED:{session.session}")
-            continue
-        ratio = prod(
-            (
-                Fraction(split.ratio)
-                for split in ledger.splits
-                if entry.executed_at < split.effective_at <= bar.starts_at
-            ),
-            start=Fraction(1),
-        )
-        comparisons = (
-            Fraction(bar.bar.low) * ratio <= Fraction(plan.stop),
-            Fraction(bar.bar.high) * ratio >= Fraction(plan.target),
-            Fraction(bar.bar.close) * ratio <= Fraction(plan.breakout),
-        )
-        for name, reached in zip(names, comparisons, strict=True):
-            if name != "thesis" and not exact:
+
+        exact = next((bar for bar in usable if bar.starts_at == start), None)
+        if exact is None:
+            for name in ("stop", "target"):
                 review[name].append(f"PRICE_WINDOW_INCOMPLETE:{session.session}")
-                if bar.starts_at < start:
-                    continue
-            latest[name] = bar
-            if reached and name not in observed:
-                observed[name] = ExitCheck(
-                    state="OBSERVED",
-                    session=session.session,
-                    available_at=bar.available_at,
-                    evidence=(bar.reference,),
-                )
+        else:
+            latest["stop"] = latest["target"] = exact
+
+        # The earliest published proof is sufficient, even for a shorter
+        # window. Pre-entry extrema cannot establish a post-fill touch.
+        for bar in sorted(usable, key=lambda record: (record.available_at, record.starts_at)):
+            ratio = prod(
+                (
+                    Fraction(split.ratio)
+                    for split in ledger.splits
+                    if entry.executed_at < split.effective_at <= bar.starts_at
+                ),
+                start=Fraction(1),
+            )
+            comparisons = (
+                Fraction(bar.bar.low) * ratio <= Fraction(plan.stop),
+                Fraction(bar.bar.high) * ratio >= Fraction(plan.target),
+                Fraction(bar.bar.close) * ratio <= Fraction(plan.breakout),
+            )
+            latest["thesis"] = bar
+            for name, reached in zip(names, comparisons, strict=True):
+                if (
+                    reached
+                    and name not in observed
+                    and (name == "thesis" or bar.starts_at >= start)
+                ):
+                    observed[name] = ExitCheck(
+                        state="OBSERVED",
+                        session=session.session,
+                        available_at=bar.available_at,
+                        evidence=(bar.reference,),
+                    )
 
     checks = []
     for name in names:
@@ -372,9 +422,6 @@ def _price_checks(ledger, plan, entry, entry_session, sessions, bars, prior):
             checks.append(disabled)
             continue
         current = observed.get(name)
-        old = getattr(prior, name) if prior else None
-        if old and old.state == "OBSERVED" and (current is None or old.session <= current.session):
-            current = old
         if current:
             checks.append(current.model_copy(update={"review": tuple(review[name])}))
         elif review[name] or name not in latest:
@@ -392,8 +439,28 @@ def _price_checks(ledger, plan, entry, entry_session, sessions, bars, prior):
     return tuple(checks)
 
 
+def _retain_observed_price(current: ExitCheck, previous: ExitCheck) -> ExitCheck:
+    if previous.state == "OBSERVED" and (
+        current.state != "OBSERVED" or previous.session <= current.session
+    ):
+        return previous.model_copy(update={"review": current.review})
+    return current
+
+
 def _assess_lot(
-    ledger, market, lot, plan, today, sessions, bars, sources, evidence, errors, prior, calendar
+    ledger,
+    market,
+    lot,
+    plan,
+    today,
+    sessions,
+    bars,
+    sources,
+    evidence,
+    errors,
+    prior,
+    calendar,
+    carry_earnings,
 ):
     entry = ledger.buys[lot.execution_id]
     review = []
@@ -423,8 +490,10 @@ def _assess_lot(
         holding,
         today,
     )
+    current_earnings_event = earnings.earnings_event
     if (
         prior
+        and carry_earnings
         and prior.earnings.deadline is not None
         and (
             (earnings.state == "UNAVAILABLE" and prior.earnings.active)
@@ -442,7 +511,11 @@ def _assess_lot(
                 "review": (*earnings.review, "EARLIER_EARNINGS_EXIT_UNRECONCILED"),
             }
         )
-    stop, target, thesis = _price_checks(ledger, plan, entry, entry_session, sessions, bars, prior)
+    stop, target, thesis = _price_checks(ledger, plan, entry, entry_session, sessions, bars)
+    if prior:
+        stop = _retain_observed_price(stop, prior.stop)
+        target = _retain_observed_price(target, prior.target)
+        thesis = _retain_observed_price(thesis, prior.thesis)
     checks = (stop, target, holding, earnings, thesis)
     if ledger.position.reconciliation_required:
         review.append("CORPORATE_ACTION_RECONCILIATION_REQUIRED")
@@ -462,6 +535,7 @@ def _assess_lot(
         target=target,
         holding_period=holding,
         earnings=earnings,
+        current_earnings_event=current_earnings_event,
         thesis=thesis,
         stop_target_order_unknown=(
             stop.state == target.state == "OBSERVED"
@@ -504,9 +578,9 @@ def _changes(previous, ledger, lots, same_scope):
         old, new = prior[execution_id], current[execution_id]
         if old.plan != new.plan or old.entry != new.entry:
             changes.append("ENTRY_CONTEXT_CHANGED")
-        elif [(c.state, c.deadline, c.review) for c in old.checks] != [
-            (c.state, c.deadline, c.review) for c in new.checks
-        ]:
+        elif old.current_earnings_event != new.current_earnings_event or [
+            (c.state, c.deadline, c.earnings_event, c.review) for c in old.checks
+        ] != [(c.state, c.deadline, c.earnings_event, c.review) for c in new.checks]:
             changes.append("EXIT_CHECKS_CHANGED")
     return tuple(dict.fromkeys(changes))
 
@@ -529,15 +603,17 @@ def assess_holding(
         raise ValueError("Multiple frozen plans supplied for one execution")
     if len({source.source_id for source in earnings_sources}) != len(earnings_sources):
         raise ValueError("Duplicate earnings source policy")
-    same_scope = bool(
+    same_holding = bool(
         previous
         and previous.market == market
         and previous.ledger.instrument == ledger.instrument
-        and previous.earnings_sources == earnings_sources
         and previous.ledger.as_of < ledger.as_of
     )
+    same_scope = same_holding and {s.source_id: s for s in previous.earnings_sources} == {
+        s.source_id: s for s in earnings_sources
+    }
     prior = {}
-    if same_scope and previous.ledger.splits == tuple(
+    if same_holding and previous.ledger.splits == tuple(
         split for split in ledger.splits if split.effective_at <= previous.ledger.as_of
     ):
         prior = {lot.execution_id: lot for lot in previous.lots}
@@ -558,8 +634,7 @@ def assess_holding(
             if lot.execution_id in by_entry
         }
         today, version, sessions = _schedule(market, ledger, active_plans, calendar)
-        if previous and previous.calendar_version != version:
-            prior = {}
+        carry_earnings = same_scope and previous.calendar_version == version
         lots = tuple(
             _assess_lot(
                 ledger,
@@ -574,6 +649,7 @@ def assess_holding(
                 errors,
                 prior.get(lot.execution_id),
                 calendar,
+                carry_earnings,
             )
             for lot in ledger.position.lots
         )

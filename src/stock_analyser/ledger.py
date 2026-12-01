@@ -495,6 +495,9 @@ def read_holding_ledger(database, instrument_id: UUID) -> HoldingLedgerSnapshot:
     """Freeze one position and its effective buys and splits in the same ledger read."""
     with database.read() as repo:
         repo.connection.execution_options(isolation_level="REPEATABLE READ")
+        # The first statement establishes the repeatable-read snapshot. Use
+        # its server-side start time as the assessment evidence cutoff.
+        as_of = repo.connection.scalar(sa.select(sa.func.statement_timestamp())).astimezone(UTC)
         history, events = _history(repo.connection), _events(repo.connection)
         rows = [row for row in history if row.confirmation.instrument_id == instrument_id]
         if not rows:
@@ -504,7 +507,7 @@ def read_holding_ledger(database, instrument_id: UUID) -> HoldingLedgerSnapshot:
             instrument=repo.get_instrument(instrument_id),
             position=_replay(rows, events),
             revision=_revision(history, events),
-            as_of=datetime.now(UTC),
+            as_of=as_of,
             buys={key: trade for key, trade in active.items() if trade.side == "BUY"},
             splits=tuple(
                 event.operation

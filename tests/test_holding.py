@@ -183,14 +183,9 @@ def test_fill_group_clock_and_correction(walkthrough):
     assert "FIRST_FILL_UNAVAILABLE" in invalidated.lots[1].review
 
 
-@pytest.mark.parametrize("event_day", (date(2026, 10, 12), date(2099, 10, 12)))
-def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, event_day):
-    normal = walkthrough["normal"]
-    ledger = normal.ledger
-    _, policy, sources = example_inputs()
+def earnings_references(tmp_path, sources, stamp, event_day, *, include_unknown=False):
     refs = []
     for source in sources:
-        stamp = ledger.as_of
         event = source.events[0]
         announcement = event.announcement.model_copy(
             update={
@@ -200,13 +195,16 @@ def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, even
                 "retrieved_at": stamp,
             }
         )
-        unknown = announcement.model_copy(
-            update={
-                "evidence_id": fixture_id(f"unknown-event:{source.source_id}"),
-                "original_timezone": "UTC",
-                "normalized_session_date": None,
-            }
-        )
+        events = [event.model_copy(update={"announcement": announcement})]
+        if include_unknown:
+            unknown = announcement.model_copy(
+                update={
+                    "evidence_id": fixture_id(f"unknown-event:{source.source_id}"),
+                    "original_timezone": "UTC",
+                    "normalized_session_date": None,
+                }
+            )
+            events.append(event.model_copy(update={"event_id": "unknown", "announcement": unknown}))
         revised = source.model_copy(
             update={
                 "coverage_start": date(2026, 10, 8),
@@ -214,13 +212,19 @@ def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, even
                 "published_at": stamp,
                 "retrieved_at": stamp,
                 "available_at": stamp,
-                "events": (
-                    event.model_copy(update={"announcement": announcement}),
-                    event.model_copy(update={"event_id": "unknown", "announcement": unknown}),
-                ),
+                "events": tuple(events),
             }
         )
         refs.append(freeze_earnings_evidence(tmp_path, revised))
+    return tuple(refs)
+
+
+@pytest.mark.parametrize("event_day", (date(2026, 10, 12), date(2099, 10, 12)))
+def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, event_day):
+    normal = walkthrough["normal"]
+    ledger = normal.ledger
+    _, policy, sources = example_inputs()
+    refs = earnings_references(tmp_path, sources, ledger.as_of, event_day, include_unknown=True)
 
     class BoundedCalendar(ExchangeCalendarAdapter):
         def schedule(self, market, venue, start, end):
@@ -236,10 +240,11 @@ def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, even
         calendar,
         plans=(plan,),
         earnings_sources=policy.sources,
-        earnings_references=tuple(refs),
+        earnings_references=refs,
     )
     lot = result.lots[0]
     assert lot.holding_period.state == "SCHEDULED"
+    assert lot.earnings.earnings_event.event_date == event_day
     if event_day.year > 2026:
         assert lot.earnings.state == "UNAVAILABLE"
         assert "PRE_EVENT_CALENDAR_UNAVAILABLE" in lot.earnings.review
@@ -257,3 +262,152 @@ def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, even
     )
     assert later.lots[0].earnings.state == "OVERDUE"
     assert "EARLIER_EARNINGS_EXIT_UNRECONCILED" in later.lots[0].earnings.review
+
+
+@pytest.mark.parametrize("change", ("calendar-outage", "reordered-sources", "backdated-split"))
+def test_observed_stop_survives_independent_evidence_gaps(walkthrough, change):
+    normal = walkthrough["normal"]
+    ledger, sources = normal.ledger, normal.earnings_sources
+    lot = normal.lots[0]
+    calendar = ExchangeCalendarAdapter()
+    entry_day = lot.entry.executed_at.date()
+    (session,) = calendar.schedule(US_MARKET, ledger.instrument.venue, entry_day, entry_day)
+    touched = price(normal, session, lot.entry.executed_at, low="98")
+    previous = assess_holding(
+        US_MARKET, ledger, calendar, plans=(lot.plan,), prices=(touched,), earnings_sources=sources
+    )
+    assert previous.lots[0].stop.state == "OBSERVED"
+    ledger = ledger.model_copy(update={"as_of": ledger.as_of + timedelta(minutes=1)})
+
+    if change == "calendar-outage":
+
+        class UnavailableCalendar(ExchangeCalendarAdapter):
+            def schedule(self, market, venue, start, end):
+                raise ValueError("Calendar temporarily unavailable")
+
+        calendar = UnavailableCalendar()
+    elif change == "reordered-sources":
+        sources = sources[::-1]
+    else:
+        split = CorporateAction(
+            instrument_id=ledger.instrument.instrument_id,
+            kind="SPLIT",
+            ratio="2",
+            effective_at=session.closes_at - timedelta(hours=1),
+            reason="confirmed backdated split",
+            idempotency_key="backdated-split",
+        )
+        ledger = ledger.model_copy(
+            update={
+                "splits": (split,),
+                "position": fifo(
+                    [(lot.execution_id, lot.entry)], [(fixture_id("backdated-split"), split)]
+                ),
+            }
+        )
+
+    updated = assess_holding(
+        US_MARKET, ledger, calendar, plans=(lot.plan,), earnings_sources=sources, previous=previous
+    )
+    checked = updated.lots[0]
+    if change == "backdated-split":
+        assert checked.stop.state == "UNAVAILABLE"
+        return
+    assert checked.stop.state == "OBSERVED"
+    assert checked.stop.evidence == (touched.reference,)
+    assert checked.next_action == "RECONCILE_EXECUTION"
+    if change == "calendar-outage":
+        assert checked.stop.review == ("HOLDING_CALENDAR_UNAVAILABLE",)
+    else:
+        assert "ASSESSMENT_SCOPE_CHANGED" not in updated.changes
+
+
+@pytest.mark.parametrize(
+    "window,offset,low,expected,incomplete",
+    (
+        ("nested", 10, "99", "OBSERVED", True),
+        ("covers-full-window", -5, "97", "OBSERVED", False),
+        ("identical", 0, "98", "OBSERVED", True),
+        ("same-window-conflict", 0, "97", "UNAVAILABLE", False),
+        ("nested-conflict", 10, "97", "UNAVAILABLE", False),
+    ),
+)
+def test_price_windows_distinguish_nesting_and_conflicts(
+    walkthrough, window, offset, low, expected, incomplete
+):
+    normal = walkthrough["normal"]
+    ledger, lot = normal.ledger, normal.lots[0]
+    calendar = ExchangeCalendarAdapter()
+    start = lot.entry.executed_at
+    first, second = calendar.schedule(
+        US_MARKET, ledger.instrument.venue, start.date(), ledger.as_of.date()
+    )
+    partial_start = start + timedelta(minutes=5)
+    partial = price(normal, first, partial_start, low="98")
+    other = price(normal, first, partial_start + timedelta(minutes=offset), low=low).model_copy(
+        update={"reference": f"synthetic://price/{window}"}
+    )
+    later = price(normal, second, second.opens_at)
+    result = assess_holding(
+        US_MARKET,
+        ledger,
+        calendar,
+        plans=(lot.plan,),
+        prices=(other, partial, later),
+    )
+    stop = result.lots[0].stop
+    assert stop.state == expected
+    assert (f"PRICE_BAR_CONFLICT:{first.session}" in stop.review) == (expected == "UNAVAILABLE")
+    assert (f"PRICE_WINDOW_INCOMPLETE:{first.session}" in stop.review) == incomplete
+
+
+def test_earnings_date_change_with_same_deadline_is_visible(walkthrough, tmp_path):
+    normal = walkthrough["normal"]
+    ledger = normal.ledger
+    calendar = ExchangeCalendarAdapter()
+    plan = normal.lots[0].plan
+    _, policy, sources = example_inputs()
+    saturday, monday = date(2026, 10, 10), date(2026, 10, 12)
+    earlier = assess_holding(
+        US_MARKET,
+        ledger,
+        calendar,
+        plans=(plan,),
+        earnings_sources=policy.sources,
+        earnings_references=earnings_references(tmp_path, sources, ledger.as_of, saturday),
+    )
+    ledger = ledger.model_copy(update={"as_of": ledger.as_of + timedelta(minutes=1)})
+    updated = assess_holding(
+        US_MARKET,
+        ledger,
+        calendar,
+        plans=(plan,),
+        earnings_sources=policy.sources,
+        earnings_references=earnings_references(tmp_path, sources, ledger.as_of, monday),
+        previous=earlier,
+    )
+
+    first, second = earlier.lots[0].earnings, updated.lots[0].earnings
+    assert first.state == second.state == "OVERDUE"
+    assert first.deadline == second.deadline == datetime(2026, 10, 9, 20, tzinfo=UTC)
+    assert first.earnings_event.event_id == second.earnings_event.event_id
+    assert first.earnings_event.event_date == saturday
+    assert second.earnings_event.event_date == monday
+    assert updated.changes == ("EXIT_CHECKS_CHANGED",)
+
+    tuesday = date(2026, 10, 13)
+    ledger = ledger.model_copy(update={"as_of": ledger.as_of + timedelta(minutes=1)})
+    later = assess_holding(
+        US_MARKET,
+        ledger,
+        calendar,
+        plans=(plan,),
+        earnings_sources=policy.sources,
+        earnings_references=earnings_references(tmp_path, sources, ledger.as_of, tuesday),
+        previous=updated,
+    )
+    lot = later.lots[0]
+    assert lot.earnings.deadline == second.deadline
+    assert lot.earnings.earnings_event.event_date == monday
+    assert lot.current_earnings_event.event_date == tuesday
+    assert later.changes == ("EXIT_CHECKS_CHANGED",)
