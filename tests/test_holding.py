@@ -183,11 +183,11 @@ def test_fill_group_clock_and_correction(walkthrough):
     assert "FIRST_FILL_UNAVAILABLE" in invalidated.lots[1].review
 
 
-def test_rescheduled_earnings_can_be_due_with_an_unresolved_other_event(walkthrough, tmp_path):
+@pytest.mark.parametrize("event_day", (date(2026, 10, 12), date(2099, 10, 12)))
+def test_holding_deadline_is_independent_of_earnings(walkthrough, tmp_path, event_day):
     normal = walkthrough["normal"]
     ledger = normal.ledger
     _, policy, sources = example_inputs()
-    event_day = date(2026, 10, 12)
     refs = []
     for source in sources:
         stamp = ledger.as_of
@@ -221,7 +221,14 @@ def test_rescheduled_earnings_can_be_due_with_an_unresolved_other_event(walkthro
             }
         )
         refs.append(freeze_earnings_evidence(tmp_path, revised))
-    calendar = ExchangeCalendarAdapter()
+
+    class BoundedCalendar(ExchangeCalendarAdapter):
+        def schedule(self, market, venue, start, end):
+            if end.year > 2026:
+                raise ValueError("Event date outside fixture calendar")
+            return super().schedule(market, venue, start, end)
+
+    calendar = BoundedCalendar()
     plan = normal.lots[0].plan
     result = assess_holding(
         US_MARKET,
@@ -233,6 +240,10 @@ def test_rescheduled_earnings_can_be_due_with_an_unresolved_other_event(walkthro
     )
     lot = result.lots[0]
     assert lot.holding_period.state == "SCHEDULED"
+    if event_day.year > 2026:
+        assert lot.earnings.state == "UNAVAILABLE"
+        assert "PRE_EVENT_CALENDAR_UNAVAILABLE" in lot.earnings.review
+        return
     assert lot.earnings.deadline == datetime(2026, 10, 9, 20, tzinfo=UTC)
     assert lot.earnings.state == "OVERDUE"
     assert lot.earnings.review == ("issuer:EVENT_UNRESOLVED", "independent:EVENT_UNRESOLVED")

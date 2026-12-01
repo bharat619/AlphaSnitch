@@ -145,7 +145,7 @@ def _deadline(session: CalendarSession, as_of, today, *, available_at, evidence=
     )
 
 
-def _schedule(market, ledger, plans, earnings, calendar):
+def _schedule(market, ledger, plans, calendar):
     zone = ZoneInfo(market.timezone)
     today = ledger.as_of.astimezone(zone).date()
     entry_days = [
@@ -161,34 +161,31 @@ def _schedule(market, ledger, plans, earnings, calendar):
             *(entry.executed_at.astimezone(zone).date() for entry in anchors if entry is not None),
         )
     )
-    event_days = [
-        event.announcement.normalized_session_date
-        for source in earnings
-        if source.available_at <= ledger.as_of
-        for event in (*source.events, source.recent_event)
-        if event is not None
-        and event.announcement.normalized_session_date is not None
-        and event.announcement.normalized_session_date >= first_day
-    ]
     duration = max((plan.max_holding_sessions or 1 for plan in plans.values()), default=1)
     venue = ledger.instrument.venue
     try:
         start = first_day - timedelta(days=14)
-        end = max(today, *entry_days, *event_days, max(entry_days) + timedelta(days=duration * 3))
-        calendar_reference(market, venue)
-        version = calendar.data_version(market, venue)
-        sessions = calendar.schedule(market, venue, start, end)
-        dates = [item.session for item in sessions]
-        if dates != sorted(set(dates)) or any(
-            not start <= item.session <= end
-            or item.opens_at.astimezone(zone).date() != item.session
-            or item.closes_at.astimezone(zone).date() != item.session
-            for item in sessions
-        ):
-            raise ValueError("Invalid venue schedule")
+        end = max(today, max(entry_days) + timedelta(days=duration * 3))
+        version, sessions = _venue_schedule(market, venue, calendar, start, end)
     except (OverflowError, ValueError):
         return today, None, ()
     return today, version, sessions
+
+
+def _venue_schedule(market, venue, calendar, start, end):
+    zone = ZoneInfo(market.timezone)
+    calendar_reference(market, venue)
+    version = calendar.data_version(market, venue)
+    sessions = calendar.schedule(market, venue, start, end)
+    dates = [item.session for item in sessions]
+    if dates != sorted(set(dates)) or any(
+        not start <= item.session <= end
+        or item.opens_at.astimezone(zone).date() != item.session
+        or item.closes_at.astimezone(zone).date() != item.session
+        for item in sessions
+    ):
+        raise ValueError("Invalid venue schedule")
+    return version, sessions
 
 
 def _entry_session(entry, sessions):
@@ -217,7 +214,7 @@ def _holding_deadline(plan, entry_session, sessions, ledger, today):
 
 
 def _earnings_deadline(
-    ledger, market, sources, evidence, errors, sessions, entry_day, holding, today
+    ledger, market, sources, evidence, errors, calendar, entry_day, holding, today
 ):
     selected, usable, source_reasons = select_earnings_sources(
         ledger.instrument,
@@ -227,8 +224,6 @@ def _earnings_deadline(
         evidence,
     )
     reasons = list((*errors, *source_reasons))
-    if not sessions:
-        reasons.append("EARNINGS_CALENDAR_UNAVAILABLE")
     if holding.session is None:
         reasons.append("HOLDING_WINDOW_UNAVAILABLE")
     horizon = max(today, holding.session or today)
@@ -270,7 +265,17 @@ def _earnings_deadline(
         agreed = set.intersection(*event_sets)
     if agreed:
         event_id, day = min(agreed, key=lambda event: (event[1], event[0]))
-        prior = [session for session in sessions if session.session < day]
+        # An unsupported earnings date cannot invalidate the holding and price calendar.
+        try:
+            _, prior = _venue_schedule(
+                market,
+                ledger.instrument.venue,
+                calendar,
+                day - timedelta(days=14),
+                day - timedelta(days=1),
+            )
+        except (OverflowError, ValueError):
+            prior = ()
         if prior:
             return _deadline(
                 prior[-1],
@@ -387,7 +392,9 @@ def _price_checks(ledger, plan, entry, entry_session, sessions, bars, prior):
     return tuple(checks)
 
 
-def _assess_lot(ledger, market, lot, plan, today, sessions, bars, sources, evidence, errors, prior):
+def _assess_lot(
+    ledger, market, lot, plan, today, sessions, bars, sources, evidence, errors, prior, calendar
+):
     entry = ledger.buys[lot.execution_id]
     review = []
     if plan is None or plan.entry.resolve(ledger) is None or plan.frozen_at > entry.executed_at:
@@ -411,7 +418,7 @@ def _assess_lot(ledger, market, lot, plan, today, sessions, bars, sources, evide
         sources,
         evidence,
         errors,
-        sessions,
+        calendar,
         entry.executed_at.astimezone(ZoneInfo(market.timezone)).date(),
         holding,
         today,
@@ -550,7 +557,7 @@ def assess_holding(
             for lot in ledger.position.lots
             if lot.execution_id in by_entry
         }
-        today, version, sessions = _schedule(market, ledger, active_plans, evidence, calendar)
+        today, version, sessions = _schedule(market, ledger, active_plans, calendar)
         if previous and previous.calendar_version != version:
             prior = {}
         lots = tuple(
@@ -566,6 +573,7 @@ def assess_holding(
                 evidence,
                 errors,
                 prior.get(lot.execution_id),
+                calendar,
             )
             for lot in ledger.position.lots
         )
