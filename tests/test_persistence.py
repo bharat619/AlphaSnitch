@@ -2639,6 +2639,7 @@ def test_sell_scan_freezes_revision_and_shared_provider(database, tmp_path, monk
         TradeConfirmation,
         freeze_open_holdings,
         portfolio_state,
+        read_holding_ledger,
         record_execution,
         record_ledger_event,
     )
@@ -2689,6 +2690,11 @@ def test_sell_scan_freezes_revision_and_shared_provider(database, tmp_path, monk
     before = portfolio_state(database)
     frozen, revision = freeze_open_holdings(database, "US")
     assert frozen[0]["entries"][0]["confirmation"]["recommendation_id"] == "corrected-link"
+    holding = read_holding_ledger(database, original.confirmation.instrument_id)
+    assert holding.revision == revision
+    assert holding.buys[original.execution_id] == corrected
+    assert holding.position.quantity == 2
+    assert holding.position.cost_basis == 24
     active = peak = 0
     gate = threading.Lock()
     changed = False

@@ -205,6 +205,28 @@ uv run --locked stock-analyser --config config.example.toml doctor
 
 Tests cover offline menu/help, configuration precedence and path creation, unsupported markets, missing/invalid configuration, credential redaction in errors and exception logs, and version/configuration recording. Update dependencies intentionally with `uv lock`, then rerun the focused checks. Live provider calls and trading decisions remain outside these foundation stories; PostgreSQL repository and report checks are described above and below.
 
+## Offline holding assessment
+
+Run the synthetic walkthrough with the locked environment.
+
+```sh
+uv run --locked python -m stock_analyser.holding_example --output ./holding-example-output
+```
+
+The six JSON assessments follow a confirmed nine-share position from its scheduled
+exit through a partial fill, an overdue deadline, and a confirmed close. They
+include the remaining FIFO quantity, source and cutoff information, and review
+flags that can appear alongside exit findings.
+
+For programmatic use, pass a snapshot from `read_holding_ledger` to
+`assess_holding`, along with dated price and earnings evidence and the frozen
+plans linked to the actual buy executions. Supply the holding duration
+explicitly for each plan. An entry-session daily bar can establish its closing
+price, while stop and target checks require post-fill extrema. The assessment
+uses completed regular sessions and confirmed ledger splits to compare raw
+prices in the entry price basis. The synthetic example supplies its own price
+and earnings evidence. Report integration and persistence are a later slice.
+
 ## Continuous integration
 
 [GitHub Actions](.github/workflows/ci.yml) runs on pull requests targeting `main`, pushes to `main`, and merge-queue checks. The `Tests (Python 3.12)` check installs locked dependencies on Ubuntu, runs the test suite, checks lint and formatting, and launches CLI help. It starts PostgreSQL 18 and runs disposable-database integration tests as well as offline checks. It needs no provider credentials. Actions and uv versions are pinned; superseded runs are cancelled automatically.
