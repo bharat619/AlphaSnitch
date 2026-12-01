@@ -167,6 +167,16 @@ def _load(reference):
     return evidence
 
 
+def load_earnings_evidence(references):
+    evidence, errors = [], []
+    for ref in references:
+        try:
+            evidence.append(_load(ref))
+        except (OSError, ValueError):
+            errors.append(f"EVIDENCE_UNREADABLE:{ref.sha256}")
+    return tuple(evidence), tuple(errors)
+
+
 class EarningsContext(Contract):
     market: MarketContext
     instrument: Instrument
@@ -200,6 +210,59 @@ class EarningsCalendar(Contract):
     sessions: tuple[CalendarSession, ...]
 
 
+def select_earnings_sources(
+    instrument, timezone, as_of, sources, evidence, *, holding_window=None, require_recent=False
+):
+    selected, usable, reasons = [], [], []
+    if {s.role for s in sources} != {"issuer", "independent"}:
+        reasons.append("ISSUER_AND_CORROBORATOR_REQUIRED")
+    if len({s.publisher_id for s in sources}) != len(sources):
+        reasons.append("SOURCES_NOT_INDEPENDENT")
+    if any(e.source_id not in {s.source_id for s in sources} for e in evidence):
+        reasons.append("UNCONFIGURED_SOURCE")
+    for source_policy in sources:
+        sid = source_policy.source_id
+        matches = [e for e in evidence if e.source_id == sid]
+        if len(matches) != 1:
+            reasons.append(f"{sid}:MISSING_OR_DUPLICATE_SOURCE")
+            continue
+        source = matches[0]
+        if (
+            source.instrument_id != instrument.instrument_id
+            or source.security_id != instrument.security_id
+            or source.exchange_timezone != timezone
+            or source.publisher_id != source_policy.publisher_id
+        ):
+            reasons.append(f"{sid}:IDENTITY_MISMATCH")
+            continue
+        if source.available_at > as_of:
+            reasons.append(f"{sid}:EVIDENCE_NOT_YET_AVAILABLE")
+            continue
+        selected.append(source)
+        before = len(reasons)
+        if (
+            source_policy.qualification != "SYNTHETIC"
+            or not source_policy.qualification_reference
+            or source.scope != "synthetic"
+        ):
+            reasons.append(f"{sid}:SOURCE_UNQUALIFIED")
+        if source_policy.max_age_seconds is None:
+            reasons.append(f"{sid}:FRESHNESS_POLICY_UNSET")
+        elif as_of - source.coverage_as_of > timedelta(seconds=source_policy.max_age_seconds):
+            reasons.append(f"{sid}:EVIDENCE_STALE")
+        if source.coverage_state != "VERIFIED":
+            reasons.append(f"{sid}:FORWARD_COVERAGE_UNVERIFIED")
+        if holding_window and not (
+            source.coverage_start <= holding_window[0] <= holding_window[1] <= source.coverage_end
+        ):
+            reasons.append(f"{sid}:FORWARD_COVERAGE_INCOMPLETE")
+        if require_recent and source.recent_event_state == "UNKNOWN":
+            reasons.append(f"{sid}:RECENT_EVENT_UNKNOWN")
+        if len(reasons) == before:
+            usable.append(source)
+    return selected, usable, reasons
+
+
 def _evaluate(context, policy, evidence, calendar, load_errors):
     reasons = list(load_errors)
     comparisons = dict.fromkeys(CHECKS)
@@ -231,56 +294,16 @@ def _evaluate(context, policy, evidence, calendar, load_errors):
             if not latest or latest[-1].session != context.signal_session:
                 reasons.append("SIGNAL_SESSION_STALE")
 
-    selected = []
-    if {s.role for s in policy.sources} != {"issuer", "independent"}:
-        reasons.append("ISSUER_AND_CORROBORATOR_REQUIRED")
-    if len({s.publisher_id for s in policy.sources}) != len(policy.sources):
-        reasons.append("SOURCES_NOT_INDEPENDENT")
-    if any(e.source_id not in {s.source_id for s in policy.sources} for e in evidence):
-        reasons.append("UNCONFIGURED_SOURCE")
-    for source_policy in policy.sources:
-        sid = source_policy.source_id
-        matches = [e for e in evidence if e.source_id == sid]
-        if len(matches) != 1:
-            reasons.append(f"{sid}:MISSING_OR_DUPLICATE_SOURCE")
-            continue
-        source = matches[0]
-        if (
-            source.instrument_id != context.instrument.instrument_id
-            or source.security_id != context.instrument.security_id
-            or source.exchange_timezone != context.market.timezone
-            or source.publisher_id != source_policy.publisher_id
-        ):
-            reasons.append(f"{sid}:IDENTITY_MISMATCH")
-            continue
-        if source.available_at > context.as_of:
-            reasons.append(f"{sid}:EVIDENCE_NOT_YET_AVAILABLE")
-            continue
-        selected.append(source)
-        if (
-            source_policy.qualification != "SYNTHETIC"
-            or not source_policy.qualification_reference
-            or source.scope != "synthetic"
-        ):
-            reasons.append(f"{sid}:SOURCE_UNQUALIFIED")
-        if source_policy.max_age_seconds is None:
-            reasons.append(f"{sid}:FRESHNESS_POLICY_UNSET")
-        elif context.as_of - source.coverage_as_of > timedelta(
-            seconds=source_policy.max_age_seconds
-        ):
-            reasons.append(f"{sid}:EVIDENCE_STALE")
-        if source.coverage_state != "VERIFIED":
-            reasons.append(f"{sid}:FORWARD_COVERAGE_UNVERIFIED")
-        if (
-            holding
-            and not source.coverage_start
-            <= context.signal_session
-            <= holding.session
-            <= source.coverage_end
-        ):
-            reasons.append(f"{sid}:FORWARD_COVERAGE_INCOMPLETE")
-        if source.recent_event_state == "UNKNOWN":
-            reasons.append(f"{sid}:RECENT_EVENT_UNKNOWN")
+    selected, _, source_reasons = select_earnings_sources(
+        context.instrument,
+        context.market.timezone,
+        context.as_of,
+        policy.sources,
+        evidence,
+        holding_window=(context.signal_session, holding.session) if holding else None,
+        require_recent=True,
+    )
+    reasons.extend(source_reasons)
 
     # No conflict resolution by picking a preferred or more permissive source.
     signatures = {
@@ -427,12 +450,7 @@ def assess_earnings(
     """Evaluate retained records without any provider or model calls."""
     context = EarningsContext.model_validate_json(context.model_dump_json())
     policy = EarningsPolicy.model_validate_json(policy.model_dump_json())
-    evidence, errors = [], []
-    for ref in references:
-        try:
-            evidence.append(_load(ref))
-        except (OSError, ValueError):
-            errors.append(f"EVIDENCE_UNREADABLE:{ref.sha256}")
+    evidence, errors = load_earnings_evidence(references)
     start, end = _bounds(context, policy, evidence)
     calendar_reference(context.market, context.instrument.venue)
     retained_calendar = EarningsCalendar(

@@ -2158,6 +2158,37 @@ def test_ledger_restart_idempotency_and_conflict(database):
         assert all(isinstance(p["confirmation"]["price"], str) for p in payloads)
 
 
+def test_holding_cutoff_precedes_sale_committed_during_read(database, monkeypatch):
+    from stock_analyser import ledger
+
+    instrument = ledger_instrument(database)
+    bought = ledger.record_execution(database, ledger_trade(instrument))
+    sale = ledger_trade(instrument, "SELL", "4")
+    history = ledger._history
+    before_sale = after_sale = None
+
+    def commit_sale_after_first_read(connection, instrument_id=None):
+        nonlocal before_sale, after_sale
+        rows = history(connection, instrument_id)
+        if before_sale is None:
+            before_sale = connection.scalar(sa.select(sa.func.clock_timestamp()))
+            # The holding transaction still owns its connection. Recording the
+            # sale uses a second connection and commits before the read returns.
+            ledger.record_execution(database, sale)
+            after_sale = connection.scalar(sa.select(sa.func.clock_timestamp()))
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "_history", commit_sale_after_first_read)
+        old = ledger.read_holding_ledger(database, instrument.instrument_id)
+    new = ledger.read_holding_ledger(database, instrument.instrument_id)
+
+    assert old.position.quantity == 10
+    assert new.position.quantity == 6
+    assert old.revision == bought.portfolio_revision != new.revision
+    assert old.as_of <= before_sale < after_sale <= new.as_of
+
+
 def test_competing_sales_and_duplicate_confirmation(database):
     from stock_analyser.ledger import portfolio, record_execution
 
@@ -2639,6 +2670,7 @@ def test_sell_scan_freezes_revision_and_shared_provider(database, tmp_path, monk
         TradeConfirmation,
         freeze_open_holdings,
         portfolio_state,
+        read_holding_ledger,
         record_execution,
         record_ledger_event,
     )
@@ -2689,6 +2721,11 @@ def test_sell_scan_freezes_revision_and_shared_provider(database, tmp_path, monk
     before = portfolio_state(database)
     frozen, revision = freeze_open_holdings(database, "US")
     assert frozen[0]["entries"][0]["confirmation"]["recommendation_id"] == "corrected-link"
+    holding = read_holding_ledger(database, original.confirmation.instrument_id)
+    assert holding.revision == revision
+    assert holding.buys[original.execution_id] == corrected
+    assert holding.position.quantity == 2
+    assert holding.position.cost_basis == 24
     active = peak = 0
     gate = threading.Lock()
     changed = False

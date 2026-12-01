@@ -9,6 +9,7 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -305,11 +306,7 @@ def freeze_open_holdings(database, market_id):
             instrument = repo.get_instrument(instrument_id)
             if position.quantity <= 0 or instrument.market_id != market_id:
                 continue
-            active = {r.execution_id: r.confirmation for r in rows}
-            for event in events:
-                operation = event.operation
-                if isinstance(operation, Correction) and operation.target_execution_id in active:
-                    active[operation.target_execution_id] = operation.replacement
+            active = _effective_executions(rows, events)
             entries = []
             for lot in position.lots:
                 trade = active[lot.execution_id]
@@ -422,25 +419,104 @@ def _empty_position(trade):
     )
 
 
-def _replay(history, events):
+def _effective_executions(history, events):
     active = {r.execution_id: r.confirmation for r in history}
-    instrument_id = history[0].confirmation.instrument_id
-    splits, unresolved = [], []
     for event in events:
         operation = event.operation
         if isinstance(operation, Correction) and operation.target_execution_id in active:
             active[operation.target_execution_id] = operation.replacement
-        elif isinstance(operation, CorporateAction) and operation.instrument_id == instrument_id:
+    return {execution_id: trade for execution_id, trade in active.items() if trade is not None}
+
+
+def _replay(history, events):
+    active = _effective_executions(history, events)
+    instrument_id = history[0].confirmation.instrument_id
+    splits, unresolved = [], []
+    for event in events:
+        operation = event.operation
+        if isinstance(operation, CorporateAction) and operation.instrument_id == instrument_id:
             if operation.kind == "SPLIT":
                 splits.append((event.event_id, operation))
             else:
                 unresolved.append(event.event_id)
     position = fifo(
-        [(eid, t) for eid, t in active.items() if t is not None],
+        list(active.items()),
         splits,
         template=history[0].confirmation,
     )
     return position.model_copy(update={"reconciliation_required": tuple(unresolved)})
+
+
+class HoldingLedgerSnapshot(Contract):
+    instrument: Instrument
+    position: Position
+    revision: Text
+    as_of: AwareDatetime
+    buys: dict[UUID, TradeConfirmation]
+    splits: tuple[CorporateAction, ...] = ()
+
+    @model_validator(mode="after")
+    def valid_snapshot(self):
+        instrument, position = self.instrument, self.position
+        if (position.instrument_id, position.venue, position.currency) != (
+            instrument.instrument_id,
+            instrument.venue,
+            instrument.quote_currency,
+        ):
+            raise ValueError("Holding position differs from the instrument")
+        for trade in self.buys.values():
+            if (
+                trade.side != "BUY"
+                or (trade.instrument_id, trade.venue, trade.currency)
+                != (instrument.instrument_id, instrument.venue, instrument.quote_currency)
+                or trade.executed_at > self.as_of
+            ):
+                raise ValueError(
+                    "Holding entry is not an effective buy for the instrument at cutoff"
+                )
+        for split in self.splits:
+            if (
+                split.kind != "SPLIT"
+                or split.instrument_id != instrument.instrument_id
+                or split.effective_at > self.as_of
+            ):
+                raise ValueError("Holding split differs from the instrument or cutoff")
+        lots = position.lots
+        if (
+            any(lot.quantity <= 0 or lot.execution_id not in self.buys for lot in lots)
+            or len({lot.execution_id for lot in lots}) != len(lots)
+            or sum(Fraction(lot.quantity) for lot in lots) != Fraction(position.quantity)
+        ):
+            raise ValueError("Holding lots differ from confirmed entries or quantity")
+        return self
+
+
+def read_holding_ledger(database, instrument_id: UUID) -> HoldingLedgerSnapshot:
+    """Freeze one position and its effective buys and splits in the same ledger read."""
+    with database.read() as repo:
+        repo.connection.execution_options(isolation_level="REPEATABLE READ")
+        # The first statement establishes the repeatable-read snapshot. Use
+        # its server-side start time as the assessment evidence cutoff.
+        as_of = repo.connection.scalar(sa.select(sa.func.statement_timestamp())).astimezone(UTC)
+        history, events = _history(repo.connection), _events(repo.connection)
+        rows = [row for row in history if row.confirmation.instrument_id == instrument_id]
+        if not rows:
+            raise ValueError("No confirmed ledger history for the holding")
+        active = _effective_executions(rows, events)
+        return HoldingLedgerSnapshot(
+            instrument=repo.get_instrument(instrument_id),
+            position=_replay(rows, events),
+            revision=_revision(history, events),
+            as_of=as_of,
+            buys={key: trade for key, trade in active.items() if trade.side == "BUY"},
+            splits=tuple(
+                event.operation
+                for event in events
+                if isinstance(event.operation, CorporateAction)
+                and event.operation.instrument_id == instrument_id
+                and event.operation.kind == "SPLIT"
+            ),
+        )
 
 
 def record_ledger_event(database, operation: Correction | CorporateAction) -> LedgerEventReceipt:
