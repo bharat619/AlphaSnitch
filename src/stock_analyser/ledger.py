@@ -257,8 +257,10 @@ def validate_instrument(confirmation, instrument: Instrument):
                 raise ValueError(f"Execution {name} must be a multiple of {increment}")
 
 
-def portfolio_state(database) -> tuple[list[Position], str]:
-    """Read positions and their revision from one consistent database snapshot."""
+def portfolio_state_with_reconciliation(
+    database,
+) -> tuple[list[Position], str, dict[UUID, list[UUID]]]:
+    """Read positions, revision and unresolved corporate actions in the same snapshot."""
     with database.read() as repo:
         repo.connection.execution_options(isolation_level="REPEATABLE READ")
         history = _history(repo.connection)
@@ -266,7 +268,23 @@ def portfolio_state(database) -> tuple[list[Position], str]:
         for receipt in history:
             grouped.setdefault(receipt.confirmation.instrument_id, []).append(receipt)
         events = _events(repo.connection)
-        return ([_replay(rows, events) for rows in grouped.values()], _revision(history, events))
+        unresolved = {}
+        for event in events:
+            if event.status == "RECONCILIATION_REQUIRED" and isinstance(
+                event.operation, CorporateAction
+            ):
+                unresolved.setdefault(event.operation.instrument_id, []).append(event.event_id)
+        return (
+            [_replay(rows, events) for rows in grouped.values()],
+            _revision(history, events),
+            unresolved,
+        )
+
+
+def portfolio_state(database) -> tuple[list[Position], str]:
+    """Read positions and their revision from one consistent database snapshot."""
+    positions, revision, _ = portfolio_state_with_reconciliation(database)
+    return positions, revision
 
 
 def portfolio(database) -> list[Position]:
