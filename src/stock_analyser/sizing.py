@@ -18,7 +18,7 @@ from pydantic import (
 from stock_analyser.cache import digest
 from stock_analyser.calendars import SessionCalendar
 from stock_analyser.contracts import Contract, Currency, Text
-from stock_analyser.ledger import Position, decimal_input
+from stock_analyser.ledger import Position, decimal_input, portfolio_state_with_reconciliation
 from stock_analyser.risk import Cost, Hash, Price, RiskAssessment, replay_risk
 from stock_analyser.universe_policy import TECHNOLOGY_RULES_V1
 
@@ -72,12 +72,24 @@ class MarkedHolding(Contract):
 
 
 class RecordedHoldings(Contract):
-    """Caller-selected account scope of one consistent ledger.portfolio_state read."""
+    """Caller-selected account scope of a consistent ledger snapshot."""
 
     account_id: Text
     portfolio_revision: Text | None = None
     as_of: AwareDatetime
     positions: tuple[Position, ...]
+    unresolved_event_ids: dict[UUID, tuple[UUID, ...]] | None = None
+
+    @classmethod
+    def from_ledger(cls, database, *, account_id, as_of):
+        positions, revision, unresolved = portfolio_state_with_reconciliation(database)
+        return cls(
+            account_id=account_id,
+            as_of=as_of,
+            positions=positions,
+            portfolio_revision=revision,
+            unresolved_event_ids=unresolved,
+        )
 
     @field_validator("positions")
     @classmethod
@@ -169,6 +181,9 @@ def _holding_blockers(account, cutoff, max_age):
     elif ledger.account_id != account.account_id or ledger.as_of != account.as_of:
         reasons.append("RECORDED_HOLDINGS_SCOPE_OR_TIME_MISMATCH")
 
+    if ledger is not None and ledger.unresolved_event_ids is None:
+        reasons.append("LEDGER_EVENT_COVERAGE_UNAVAILABLE")
+
     recorded = {}
     for position in ledger.positions if ledger else ():
         key = position.instrument_id
@@ -183,6 +198,8 @@ def _holding_blockers(account, cutoff, max_age):
             reasons.append(f"DUPLICATE_HOLDING/{key}")
         seen.add(key)
         pos = recorded.get(key)
+        if ledger and ledger.unresolved_event_ids and ledger.unresolved_event_ids.get(key):
+            reasons.append(f"LEDGER_RECONCILIATION_REQUIRED/{key}")
         if (
             holding.external_quantity is None
             or Fraction(holding.quantity) - Fraction(holding.external_quantity)
@@ -298,6 +315,16 @@ def _size(
     loss,
     increment,
 ):
+    if equity <= 0:
+        return SizingResult(
+            status="ZERO",
+            reasons=("NON_POSITIVE_NET_EQUITY",),
+            net_equity=str(equity),
+            quantity="0",
+            purchase_notional="0",
+            entry_outlay="0",
+            modeled_new_loss="0",
+        )
     # All operands are Fractions. Each row represents existing + q * per_share <= limit.
     sector_limit = equity * Fraction(policy.sector_pct) / 100
     limits = {

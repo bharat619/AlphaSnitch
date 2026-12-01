@@ -15,13 +15,16 @@ assessment's entry, stop, target and comparison evidence.
   snapshot. Each mark also carries its own timestamp. Supply a maximum age in
   seconds for the manual snapshot, marks and candidate terms. Equality at the
   age limit passes. The source reference identifies the manual evidence.
-- Supply a consistent account-scoped ledger revision and positions, as returned
-  by `ledger.portfolio_state` for the selected scope. Attest the revision as of
-  the account snapshot. For each instrument, the confirmed ledger quantity plus
+- Use `RecordedHoldings.from_ledger(database, account_id=..., as_of=...)` on the
+  selected account ledger. It reads positions, the revision and unresolved event
+  IDs by instrument in one database snapshot. Attest that revision as of the
+  account snapshot. For each instrument, the confirmed ledger quantity plus
   the explicitly declared external quantity must equal the broker holding.
-  Declare an empty account or ledger explicitly. Unresolved ledger events block
-  sizing. A broker aggregate already net of liabilities must first be decomposed
-  into compatible balances for this contract.
+  Declare an empty account or ledger explicitly. An unresolved corporate action
+  on a held instrument blocks sizing, including when every share is held externally. A manual snapshot must
+  supply the event map (empty if checked and clear). Older snapshots missing
+  event coverage require a fresh ledger read before they can support sizing.
+  Decompose a broker aggregate already net of liabilities into compatible balances.
 - Each supported long stock or fund needs a current mark, a verified active
   protective exit and remaining exit costs per share. A mark at or below that
   exit or a triggered exit requires reconciliation. Use a versioned classification
@@ -61,7 +64,9 @@ usage, usage per additional share, maximum increment-aligned quantity and final
 usage. After rounding down, the calculation rechecks the inequalities and identifies
 every constraint the next increment would exceed. Existing breaches are visible,
 including sector breaches outside the candidate's sector. A complete assessment
-with insufficient headroom returns `ZERO`. Unavailable evidence returns
+with insufficient headroom returns `ZERO`. When net equity is zero or negative,
+sizing returns zero shares and `NON_POSITIVE_NET_EQUITY` before evaluating
+percentage limits or reporting breaches. Unavailable evidence returns
 `UNAVAILABLE` with reasons and a null quantity. Malformed values fail validation.
 
 Inputs and results round-trip through `SizingAssessment.model_validate_json`.

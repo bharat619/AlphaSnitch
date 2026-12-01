@@ -3409,3 +3409,55 @@ db.close()
         checkpoint_id="0" * 64,
     )
     assert missing.checkpoint_rejections == ("CHECKPOINT_NOT_FOUND",)
+
+
+def test_sizing_reconciles_corporate_actions_without_recorded_executions(database, tmp_path):
+    from stock_analyser.ledger import CorporateAction, portfolio_state, record_ledger_event
+    from stock_analyser.sizing import RecordedHoldings, assess_sizing
+    from stock_analyser.sizing_example import example_sizing_inputs
+
+    instrument = ledger_instrument(database)
+    inputs, calendar = example_sizing_inputs(tmp_path)
+    account = inputs.account
+    fund = account.holdings[0]
+
+    def snapshot():
+        return RecordedHoldings.from_ledger(
+            database, account_id=account.account_id, as_of=account.as_of
+        )
+
+    def size(holding, ledger):
+        selected = account.model_copy(update={"holdings": (holding,), "ledger": ledger})
+        return assess_sizing(inputs.model_copy(update={"account": selected}), calendar).result
+
+    affected = fund.model_copy(update={"instrument_id": instrument.instrument_id})
+    action = CorporateAction(
+        instrument_id=instrument.instrument_id,
+        kind="SPLIT",
+        ratio="2",
+        effective_at=inputs.as_of,
+        idempotency_key="split",
+        reason="Split",
+    )
+    record_ledger_event(database, action)
+    clear = snapshot()
+    assert clear.unresolved_event_ids == {}
+    assert size(affected, clear).quantity == "1"
+    event_ids = []
+    for kind in ("MERGER", "SPIN_OFF"):
+        event = record_ledger_event(
+            database,
+            action.model_copy(update={"kind": kind, "ratio": None, "idempotency_key": kind}),
+        )
+        assert event.position is None and event.status == "RECONCILIATION_REQUIRED"
+        event_ids.append(event.event_id)
+    ledger = snapshot()
+    assert ledger.positions == () and ledger.portfolio_revision == event.portfolio_revision
+    assert portfolio_state(database) == ([], ledger.portfolio_revision)
+    assert ledger.portfolio_revision != clear.portfolio_revision
+    assert ledger.unresolved_event_ids == {instrument.instrument_id: tuple(event_ids)}
+    assert RecordedHoldings.model_validate_json(ledger.model_dump_json()) == ledger
+    result = size(affected, ledger)
+    assert result.status == "UNAVAILABLE" and result.quantity is None
+    assert result.reasons == (f"LEDGER_RECONCILIATION_REQUIRED/{instrument.instrument_id}",)
+    assert size(fund, ledger).quantity == "1"

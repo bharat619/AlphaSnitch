@@ -374,3 +374,31 @@ def test_walkthrough_is_reproducible_in_a_fresh_process(tmp_path):
         assert (tmp_path / name).read_bytes() == data
         assessment = SizingAssessment.model_validate_json(data)
         assert isinstance(assessment.inputs, SizingInputs)
+
+
+@pytest.mark.parametrize("liabilities,equity", [("11000", "-1000"), ("10000", "0")])
+def test_non_positive_equity_explains_zero_capacity(example, liabilities, equity):
+    inputs, _ = example
+    result = sized(example, account=with_changes(inputs.account, unnetted_liabilities=liabilities))
+    assert result.status == "ZERO" and result.net_equity == equity
+    assert result.reasons == ("NON_POSITIVE_NET_EQUITY",)
+    assert (
+        result.quantity
+        == result.purchase_notional
+        == result.entry_outlay
+        == result.modeled_new_loss
+        == "0"
+    )
+    assert (
+        not result.constraints
+        and not result.binding_constraints
+        and not result.existing_sector_breaches
+    )
+
+
+def test_legacy_ledger_without_event_coverage_cannot_clear_sizing(example):
+    inputs, _ = example
+    ledger = inputs.account.ledger.model_dump(exclude={"unresolved_event_ids"})
+    result = sized(example, account=with_changes(inputs.account, ledger=ledger))
+    assert result.status == "UNAVAILABLE" and result.quantity is None
+    assert "LEDGER_EVENT_COVERAGE_UNAVAILABLE" in result.reasons

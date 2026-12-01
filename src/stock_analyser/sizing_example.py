@@ -65,6 +65,7 @@ def example_sizing_inputs(directory):
             portfolio_revision="synthetic-empty-ledger",
             as_of=stamp,
             positions=(),
+            unresolved_event_ids={},
         ),
     )
     terms = CandidateTerms(
