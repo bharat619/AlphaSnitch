@@ -4,6 +4,7 @@ No recommendations, provider calls, database writes or Phase 1 schema changes.
 """
 
 import json
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import (
     ROUND_HALF_EVEN,
@@ -89,6 +90,39 @@ class SMASpec(Contract):
             minimum_bars=self.period + self.session_offset,
             adjustment=self.price_basis,
         )
+
+
+class EMASpec(Contract):
+    """A recursively smoothed daily close from an explicitly fixed first session."""
+
+    feature_id: Literal["ema"] = "ema"
+    formula_version: Literal["sma-seed-alpha-2-over-n-plus-1"] = "sma-seed-alpha-2-over-n-plus-1"
+    implementation_version: Literal["daily-ema-1"] = "daily-ema-1"
+    numeric_version: Literal["fraction-single-round-half-even-50-1"] = (
+        "fraction-single-round-half-even-50-1"
+    )
+    period: PositiveInt
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    units: Literal["quote_currency"] = "quote_currency"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    max_bars: Literal[25000] = 25000
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=self.period,
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+
+def daily_ema_specs() -> tuple[EMASpec, ...]:
+    return tuple(EMASpec(period=period) for period in (20, 50, 100, 200))
 
 
 def daily_trend_specs() -> tuple[SMASpec, SMASpec, SMASpec]:
@@ -261,6 +295,13 @@ def _decimal(value: Fraction) -> Decimal:
         return Decimal(value.numerator) / Decimal(value.denominator)
 
 
+@dataclass(frozen=True)
+class FixedPriceWindow:
+    anchor_session: date
+    max_input_digits: int
+    max_abs_exponent: int
+
+
 def observe(
     snapshot: SnapshotReference,
     specification: ObservationSpec | SMASpec,
@@ -270,12 +311,14 @@ def observe(
     *,
     as_of: datetime,
     calculated_at: datetime,
+    fixed_window: FixedPriceWindow | None = None,
 ) -> Observation | SMAObservation:
     """Validate the entire hash chain before field-local raw-row interpretation.
 
     Integrity failures raise ValueError/OSError, never return salvaged observations.
     Calendar failures return explicit unavailability. Future raw rows are ignored
     only after authenticating the whole packet, and cannot contribute to t.
+    Fixed recursive windows also check their anchor and price operand bounds.
     """
     as_of = TypeAdapter(AwareDatetime).validate_python(as_of)
     calculated_at = TypeAdapter(AwareDatetime).validate_python(calculated_at)
@@ -283,6 +326,8 @@ def observe(
     meta = packet.metadata
     spec = specification
     sma = isinstance(spec, SMASpec)
+    if fixed_window is not None and (not sma or spec.session_offset != 0):
+        raise ValueError("Fixed-anchor price evidence requires a current daily SMA window")
     volume = spec.feature_id in ("prior_mean_volume", "relative_volume")
     needs_current = spec.feature_id not in ("prior_high", "prior_mean_volume")
     lookback = (
@@ -375,7 +420,10 @@ def observe(
             resolved.history_start or observed_session,
             observed_session,
         )
-        sessions = tuple(s for s in sessions if s.session in labels)
+        label_set = set(labels)
+        sessions = tuple(s for s in sessions if s.session in label_set)
+        if fixed_window is not None and tuple(s.session for s in sessions) != labels:
+            raise ValueError("Calendar schedule differs from the resolved price window")
         if any(s.closes_at > as_of for s in sessions):
             reasons.append("SESSION_INCOMPLETE")
         if volume and any(
@@ -387,23 +435,29 @@ def observe(
         reasons.append("UNSUPPORTED_CALENDAR")
         labels = ()
 
+    if fixed_window is not None and (not labels or labels[0] != fixed_window.anchor_session):
+        reasons.append("INCOMPATIBLE_ANCHOR_HISTORY")
+
+    rows_by_session = {}
     try:
         rows = json.loads(raw, parse_float=Decimal, parse_constant=Decimal)["bars"]
         if not isinstance(rows, list):
             raise ValueError
         # Invalid labels cannot be safely assigned to a field-local session.
-        dated = [(date.fromisoformat(row["session"]), i, row) for i, row in enumerate(rows)]
+        for index, row in enumerate(rows):
+            day = date.fromisoformat(row["session"])
+            rows_by_session.setdefault(day, []).append((index, row))
     except (ValueError, TypeError, KeyError):
-        dated = []
+        rows_by_session.clear()
         reasons.append("INVALID_PAYLOAD")
-    if len({d for d, _, _ in dated if d in labels}) < len(labels):
+    if any(day not in rows_by_session for day in labels):
         reasons.append("INSUFFICIENT_HISTORY")
     refs, prices, volumes = [], {}, {}
     pubs = {p.session: p for p in provenance.publications}
     schedule = {s.session: s for s in sessions}
     unknown = not labels
     for day in labels:
-        matching = [(i, row) for session, i, row in dated if session == day]
+        matching = rows_by_session.get(day, ())
         if len(matching) != 1:
             unknown = True
             reasons.append("MISSING_SESSION" if not matching else "DUPLICATE_SESSION")
@@ -465,7 +519,7 @@ def observe(
                 reasons.append("MISSING_VOLUME" if row.get("volume") is None else "INVALID_VOLUME")
         else:
             try:
-                prices[day] = PriceBar.model_validate(
+                price = PriceBar.model_validate(
                     {
                         "session": day,
                         **{k: row[k] for k in ("open", "high", "low", "close")},
@@ -474,6 +528,19 @@ def observe(
                 )
             except (ValidationError, KeyError, TypeError):
                 reasons.append("INVALID_OHLC")
+            else:
+                prices[day] = price
+                if fixed_window is not None and any(
+                    len(value.digits) > fixed_window.max_input_digits
+                    or abs(value.exponent) > fixed_window.max_abs_exponent
+                    for value in (
+                        price.open.as_tuple(),
+                        price.high.as_tuple(),
+                        price.low.as_tuple(),
+                        price.close.as_tuple(),
+                    )
+                ):
+                    reasons.append("NUMERIC_RESOURCE_LIMIT")
     # Only errors explicitly revalidated field-by-field may be localized. Unknown
     # quality failures remain packet-wide blockers, including publication uncertainty.
     local_codes = {
@@ -485,8 +552,24 @@ def observe(
         "DUPLICATE_SESSION",
         "UNEXPECTED_SESSION",
     }
+    # The collection heuristic compares each normalized bar with its immediate
+    # predecessor. A comparison spanning the anchor cannot use the excluded close.
+    excluded_discontinuities = set()
+    if fixed_window is not None:
+        excluded_discontinuities = {
+            current.session
+            for previous, current in zip(packet.bars, packet.bars[1:], strict=False)
+            if previous.session < fixed_window.anchor_session
+            and current.session <= fixed_window.anchor_session
+        }
     for finding in packet.findings:
         if finding.session is not None and finding.session > observed_session:
+            continue
+        if (
+            finding.code == "CORPORATE_ACTION_DISCONTINUITY"
+            and finding.row is None
+            and finding.session in excluded_discontinuities
+        ):
             continue
         if finding.severity == "error" and finding.code not in local_codes:
             reasons.append(finding.code)
