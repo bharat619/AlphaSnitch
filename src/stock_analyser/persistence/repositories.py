@@ -246,6 +246,26 @@ class Repositories:
 
         return self._get(s.report_inputs, s.report_inputs.c.run_id == run_id, ReportInput)
 
+    def put_breakout_report(self, report) -> str:
+        report_id = report.identity
+        self._immutable(
+            s.breakout_reports,
+            {"report_id": report_id},
+            report,
+            previous_report_id=report.inputs.previous_report_id,
+        )
+        return report_id
+
+    def get_breakout_report(self, report_id: str):
+        from stock_analyser.breakout_report import FrozenBreakoutReport
+
+        report = self._get(
+            s.breakout_reports, s.breakout_reports.c.report_id == report_id, FrozenBreakoutReport
+        )
+        if report.identity != report_id:
+            raise ValueError("Breakout report content identity mismatch")
+        return report
+
     def put_research(self, record) -> None:
         from stock_analyser.research import ResearchRecord
 

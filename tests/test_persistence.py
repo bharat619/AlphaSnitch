@@ -53,7 +53,7 @@ def test_migration_idempotency_and_schema(database):
     database.initialize()
     database.initialize()
     with database.engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "0008"
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "0009"
         assert (
             connection.scalar(sa.select(sa.func.count()).select_from(s.market_configurations)) == 1
         )
@@ -3498,3 +3498,113 @@ def test_sizing_reconciles_corporate_actions_without_recorded_executions(databas
     assert result.status == "UNAVAILABLE" and result.quantity is None
     assert result.reasons == (f"LEDGER_RECONCILIATION_REQUIRED/{instrument.instrument_id}",)
     assert size(fund, ledger).quantity == "1"
+
+
+def test_breakout_report_replays_offline_and_preserves_ledger_history(database, tmp_path):
+    from stock_analyser.breakout_report import BreakoutReportService, render_breakout_report
+    from stock_analyser.breakout_report_example import example_reports
+
+    database.initialize()
+    service = BreakoutReportService(database)
+    sources = tmp_path / "sources"
+    ids = dict(example_reports(sources, service))
+    assert len(set(ids.values())) == 8
+
+    env = os.environ | {
+        "STOCK_ANALYSER_DATABASE_URL": database.engine.url.render_as_string(hide_password=False),
+    }
+    with database.read() as repo:
+        entry_inputs = repo.get_breakout_report(ids["entry-only"]).inputs
+    input_path = tmp_path / "entry-inputs.json"
+    input_path.write_text(entry_inputs.model_dump_json())
+    cli = [sys.executable, "-m", "stock_analyser", "--data-dir", str(tmp_path / "reopened")]
+    composed = subprocess.run(
+        [*cli, "report", "breakout-compose", str(input_path)],
+        env=env,
+        capture_output=True,
+        check=True,
+    )
+    assert composed.stdout.decode().strip() == ids["entry-only"]
+
+    # Reopen from PostgreSQL with all original references now broken.
+    sources.rename(tmp_path / "relocated")
+    reports = {name: service.replay(report_id) for name, report_id in ids.items()}
+    entry_only = reports["entry-only"]
+    assert entry_only.results.holding is None
+    assert "Holding assessment unavailable" in render_breakout_report(entry_only).decode()
+    normal = reports["normal"].results
+    assert normal.sizing.inputs.risk.setup.status == "PASS"
+    assert normal.sizing.inputs.risk.atr.status == "AVAILABLE"
+    assert normal.sizing.inputs.risk.status == "PASS"
+    assert normal.entry_earnings.status == "PASS"
+    assert normal.sizing.result.status == "AVAILABLE"
+    assert normal.holding.no_exit_detected
+    assert reports["normal"].inputs.foundation.report.availability == "AVAILABLE"
+    assert reports["normal"].inputs.foundation.packets[0].metadata.returned_bars == 260
+
+    blocked = reports["entry-blocked"].results
+    assert blocked.sizing.inputs.risk.status == "FAIL"
+    assert blocked.entry_earnings.status == "UNAVAILABLE"
+    assert blocked.entry_earnings.load_errors[0].startswith("EVIDENCE_UNREADABLE:")
+    assert blocked.sizing.result.status == "UNAVAILABLE"
+    assert blocked.recommendation_status == "NOT_EVALUATED"
+
+    for name, state, quantity, revision in (
+        ("earnings-missing", "SCHEDULED", 9, 1),
+        ("due", "DUE", 9, 1),
+        ("partial-sale", "DUE", 5, 2),
+        ("overdue", "OVERDUE", 5, 2),
+    ):
+        report = reports[name]
+        holding = report.results.holding
+        lot = holding.lots[0]
+        assert holding.ledger.position.quantity == quantity
+        assert holding.ledger.revision == f"synthetic-ledger-{revision}"
+        assert holding.review_required
+        assert lot.holding_period.state == state
+        assert lot.earnings.state == "UNAVAILABLE"
+        markdown = render_breakout_report(report).decode()
+        assert f"Holding period — {state}" in markdown
+        assert "Earnings — UNAVAILABLE" in markdown
+        assert f"Confirmed quantity {quantity}" in markdown
+
+    partial = reports["partial-sale"]
+    assert partial.inputs.previous_report_id == ids["due"]
+    assert partial.results.holding.changes[:2] == (
+        "LEDGER_REVISION_CHANGED",
+        "CONFIRMED_QUANTITY_CHANGED",
+    )
+    assert partial.results.holding.ledger.position.cost_basis == Decimal("509.75")
+    closed = reports["closed"].results.holding
+    assert closed.ledger.position.quantity == 0
+    assert closed.ledger.position.realized_pnl == Decimal("13")
+    assert closed.closed_lot_history[0].holding_period.state == "OVERDUE"
+
+    old = reports["due"]
+    process = subprocess.run(
+        [
+            *cli,
+            "report",
+            "breakout-replay",
+            ids["due"],
+            "--json",
+        ],
+        env=env,
+        capture_output=True,
+        check=True,
+    )
+    assert process.stdout == render_breakout_report(old, as_json=True)
+
+    with database.write() as repo:
+        assert repo.put_breakout_report(old) == ids["due"]
+        rows = repo.connection.scalar(sa.select(sa.func.count()).select_from(s.breakout_reports))
+        assert rows == len(ids)
+        payload = old.model_dump(mode="json")
+        payload["evidence"]["files"].clear()
+        repo.connection.execute(
+            s.breakout_reports.update()
+            .where(s.breakout_reports.c.report_id == ids["due"])
+            .values(payload=payload)
+        )
+    with pytest.raises(ValueError, match="content identity mismatch"):
+        service.replay(ids["due"])

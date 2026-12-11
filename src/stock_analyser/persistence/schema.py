@@ -159,3 +159,11 @@ atr_checkpoints = sa.Table(
     sa.Column("payload", JSONB, nullable=False),
     sa.Index("ix_atr_checkpoints_series_session", "series_sha256", "observed_session"),
 )
+
+breakout_reports = sa.Table(
+    "breakout_reports",
+    metadata,
+    sa.Column("report_id", sa.String(64), primary_key=True),
+    sa.Column("previous_report_id", sa.String(64), sa.ForeignKey("breakout_reports.report_id")),
+    sa.Column("payload", JSONB, nullable=False),
+)

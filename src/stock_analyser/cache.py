@@ -1,6 +1,8 @@
 """Versioned, immutable cache commits. Uncommitted files are never cache hits."""
 
 import hashlib
+from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -55,8 +57,14 @@ def digest(value: object) -> str:
     return hashlib.sha256(encode(value)).hexdigest()
 
 
+_evidence_reader: ContextVar[Callable[[str, str], bytes] | None] = ContextVar(
+    "verified_evidence_reader", default=None
+)
+
+
 def verified(reference: str, sha256: str) -> bytes:
-    content = Path(reference).read_bytes()
+    reader = _evidence_reader.get()
+    content = reader(reference, sha256) if reader else Path(reference).read_bytes()
     if hashlib.sha256(content).hexdigest() != sha256:
         raise ValueError("Cache evidence hash mismatch")
     return content
