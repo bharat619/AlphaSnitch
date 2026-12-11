@@ -122,6 +122,36 @@ class EMASpec(Contract):
         )
 
 
+class RSISpec(Contract):
+    """Descriptive Wilder RSI from consecutive completed split-adjusted daily closes."""
+
+    feature_id: Literal["rsi14"] = "rsi14"
+    formula_version: Literal["wilder-close-change-mean-seed-1"] = "wilder-close-change-mean-seed-1"
+    implementation_version: Literal["daily-rsi14-1"] = "daily-rsi14-1"
+    numeric_version: Literal["fraction-single-round-half-even-50-1"] = (
+        "fraction-single-round-half-even-50-1"
+    )
+    period: Literal[14] = 14
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    units: Literal["index_0_to_100"] = "index_0_to_100"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    max_bars: Literal[25000] = 25000
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+    role: Literal["informational"] = "informational"
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=self.period + 1,
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+
 MACDFeature = Literal["macd", "macd_signal", "macd_histogram"]
 
 
