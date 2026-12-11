@@ -42,10 +42,12 @@ The engine checks the ordered labels against the declared calendar data version
 and uses the shared daily price evidence checks for each expected session.
 Weekends and exchange holidays do not introduce gaps. Shortened sessions are
 eligible once complete. Missing or duplicate expected sessions block the
-result. Older or future raw rows do not enter the recurrence. The collection
-heuristic based on a close preceding the anchor cannot establish a discontinuity
-within the consumed window. Within-window discontinuities, unsupported inputs,
-uncertain availability and packet-wide blockers still yield explicit reasons.
+result. Each consumed session must fall within its retained source's declared
+coverage and use the provider symbol effective for that instrument and session.
+Older or future raw rows do not enter the recurrence. The discontinuity heuristic
+compares each open to the previous expected close inside the consumed window,
+including when a row lacks volume. Within-window discontinuities, unsupported
+inputs, uncertain availability and packet-wide blockers yield explicit reasons.
 Broken snapshot hash chains raise an integrity error.
 
 The observation identifies the instrument, market configuration, provider,

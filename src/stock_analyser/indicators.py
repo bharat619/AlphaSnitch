@@ -23,6 +23,7 @@ from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError, model_v
 
 from stock_analyser.cache import digest, load_snapshot, verified
 from stock_analyser.calendars import CutoffPolicy, HistoryResolver, SessionCalendar
+from stock_analyser.collection import price_ratio_is_discontinuous
 from stock_analyser.contracts import (
     Contract,
     FeedCoverage,
@@ -464,6 +465,18 @@ def observe(
             continue
         index, row = matching[0]
         session = schedule[day]
+        if fixed_window is not None:
+            if not source.session_start <= day <= source.session_end:
+                reasons.append("SOURCE_SESSION_UNCOVERED")
+            try:
+                symbol = meta.instrument.provider_symbol(source.provider, day)
+            except ValueError:
+                symbol = None
+            if (
+                symbol != source.provider_symbol
+                or row.get("provider_symbol", source.provider_symbol) != source.provider_symbol
+            ):
+                reasons.append("SYMBOL_MISMATCH")
         publication = pubs.get(day)
         proven = source.retrieved_at
         if publication is None or publication.verified_at is None:
@@ -529,7 +542,6 @@ def observe(
             except (ValidationError, KeyError, TypeError):
                 reasons.append("INVALID_OHLC")
             else:
-                prices[day] = price
                 if fixed_window is not None and any(
                     len(value.digits) > fixed_window.max_input_digits
                     or abs(value.exponent) > fixed_window.max_abs_exponent
@@ -541,6 +553,18 @@ def observe(
                     )
                 ):
                     reasons.append("NUMERIC_RESOURCE_LIMIT")
+                else:
+                    prices[day] = price
+    if fixed_window is not None:
+        for previous, current in zip(labels, labels[1:], strict=False):
+            if (
+                previous in prices
+                and current in prices
+                and price_ratio_is_discontinuous(
+                    Fraction(prices[current].open) / Fraction(prices[previous].close)
+                )
+            ):
+                reasons.append("CORPORATE_ACTION_DISCONTINUITY")
     # Only errors explicitly revalidated field-by-field may be localized. Unknown
     # quality failures remain packet-wide blockers, including publication uncertainty.
     local_codes = {
@@ -552,23 +576,16 @@ def observe(
         "DUPLICATE_SESSION",
         "UNEXPECTED_SESSION",
     }
-    # The collection heuristic compares each normalized bar with its immediate
-    # predecessor. A comparison spanning the anchor cannot use the excluded close.
-    excluded_discontinuities = set()
-    if fixed_window is not None:
-        excluded_discontinuities = {
-            current.session
-            for previous, current in zip(packet.bars, packet.bars[1:], strict=False)
-            if previous.session < fixed_window.anchor_session
-            and current.session <= fixed_window.anchor_session
-        }
     for finding in packet.findings:
         if finding.session is not None and finding.session > observed_session:
             continue
+        # The dated collection heuristic can skip rows that lack volume.
+        # Fixed windows already rechecked it on adjacent authenticated OHLC.
         if (
-            finding.code == "CORPORATE_ACTION_DISCONTINUITY"
+            fixed_window is not None
+            and finding.code == "CORPORATE_ACTION_DISCONTINUITY"
             and finding.row is None
-            and finding.session in excluded_discontinuities
+            and finding.session is not None
         ):
             continue
         if finding.severity == "error" and finding.code not in local_codes:

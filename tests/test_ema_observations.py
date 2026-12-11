@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from stock_analyser.collection import immutable_write
+from stock_analyser.contracts import SymbolMapping
 from stock_analyser.ema import (
     EMAObservation,
     EMAProvenance,
@@ -32,8 +33,8 @@ def inputs(closes=(1, 2, 3, 4)):
     return calendar, rows
 
 
-def declared(calendar, *, period=3, anchor=0):
-    market, instrument, _, _ = example_inputs()
+def declared(calendar, *, period=3, anchor=0, market_instrument=None):
+    market, instrument = market_instrument or example_inputs()[:2]
     route = market.route("prices")
     return declare_ema_series(
         instrument,
@@ -46,14 +47,16 @@ def declared(calendar, *, period=3, anchor=0):
     )
 
 
-def freeze(directory, calendar, rows, count, *, revision="split-v1", delay=0, **kwargs):
+def freeze(
+    directory, calendar, rows, count, *, revision="split-v1", delay=0, minimum_bars=None, **kwargs
+):
     session = calendar.sessions[count - 1]
     stamp = session.closes_at + timedelta(hours=1 + delay)
     snapshot, provenance, _, _ = freeze_example(
         directory,
         calendar=calendar,
         rows=rows,
-        minimum_bars=count,
+        minimum_bars=count if minimum_bars is None else minimum_bars,
         as_of=stamp,
         **kwargs,
     )
@@ -179,6 +182,73 @@ def test_future_rows_and_older_prefix_do_not_move_the_seed(tmp_path):
     assert original.seed_session == extended.seed_session
     assert original.consumed_prefix_sha256 == extended.consumed_prefix_sha256
     assert original.snapshot.sha256 != extended.snapshot.sha256
+
+
+@pytest.mark.parametrize("include_volume", [True, False])
+def test_discontinuity_uses_adjacent_consumed_closes(tmp_path, include_volume):
+    calendar, rows = inputs((10, 10, 10, 10))
+    rows[2].update(open="20", high="20")
+    if not include_volume:
+        rows[2].pop("volume")
+    result = calculate(freeze(tmp_path, calendar, rows, 4))
+    assert result.status == "UNAVAILABLE"
+    assert result.reasons == ("CORPORATE_ACTION_DISCONTINUITY",)
+
+
+def test_older_close_cannot_influence_window_with_missing_anchor_volume(tmp_path):
+    calendar, rows = inputs((100, 10, 10, 10, 10))
+    rows[1].update(open="10", high="10", low="10")
+    rows[1].pop("volume")
+    series = declared(calendar, anchor=1)
+    original = calculate(freeze(tmp_path / "original", calendar, rows[1:], 5), series=series)
+    extended = calculate(freeze(tmp_path / "extended", calendar, rows, 5), series=series)
+    assert original.value == extended.value == 10
+    assert original.consumed_prefix_sha256 == extended.consumed_prefix_sha256
+
+
+def test_consumed_rows_must_be_covered_by_their_authenticated_source(tmp_path):
+    calendar, rows = inputs((10, 10, 10, 10))
+    frozen = freeze(tmp_path, calendar, rows, 4, minimum_bars=1)
+    result = calculate(frozen)
+    assert result.status == "UNAVAILABLE"
+    assert result.reasons == ("SOURCE_SESSION_UNCOVERED",)
+
+
+def test_consumed_source_symbol_must_be_effective_for_each_session(tmp_path):
+    calendar, rows = inputs((10, 10, 10, 10))
+    market, instrument, _, _ = example_inputs()
+    provider = market.route("prices").provider
+    symbol_start = calendar.sessions[-1].session
+    instrument = instrument.model_copy(
+        update={
+            "provider_symbols": (
+                SymbolMapping(
+                    provider=provider,
+                    symbol="OLD",
+                    effective_from=calendar.sessions[0].session,
+                    effective_to=symbol_start,
+                ),
+                SymbolMapping(provider=provider, symbol="NEW", effective_from=symbol_start),
+            )
+        }
+    )
+    market_instrument = (market, instrument)
+    frozen = freeze(
+        tmp_path, calendar, rows, 4, minimum_bars=1, market_instrument=market_instrument
+    )
+    series = declared(calendar, market_instrument=market_instrument)
+    result = calculate(frozen, series=series)
+    assert result.status == "UNAVAILABLE"
+    assert set(result.reasons) == {"SOURCE_SESSION_UNCOVERED", "SYMBOL_MISMATCH"}
+    one_day_series = declared(calendar, period=1, anchor=3, market_instrument=market_instrument)
+    assert calculate(frozen, series=one_day_series).value == 10
+
+
+def test_consumed_row_symbol_must_match_its_source_if_present(tmp_path):
+    calendar, rows = inputs()
+    rows[1]["provider_symbol"] = "OTHER"
+    result = calculate(freeze(tmp_path, calendar, rows, 4))
+    assert result.status == "UNAVAILABLE" and result.reasons == ("SYMBOL_MISMATCH",)
 
 
 def test_cutoff_includes_exchange_close_retrieval_and_publication(tmp_path):
@@ -308,7 +378,7 @@ def test_corrections_recompute_from_anchor_and_keep_original_for_offline_replay(
             corrected_rows[:count],
             count,
             revision="split-v2",
-            delay=24,
+            delay=2,
         )
         corrected = calculate(frozen, series=series)
         assert corrected.value == expected

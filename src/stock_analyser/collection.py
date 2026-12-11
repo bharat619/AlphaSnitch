@@ -5,6 +5,7 @@ import json
 import os
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
@@ -100,6 +101,11 @@ def immutable_write(path: Path, content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def price_ratio_is_discontinuous(ratio: Decimal | Fraction) -> bool:
+    """The collection quality heuristic for an open relative to the previous close."""
+    return ratio <= Decimal("0.6") or ratio >= Decimal("1.6")
+
+
 def validate_prices(
     response: RawPriceResponse, resolution: ResolvedHistory
 ) -> tuple[tuple[PriceBar, ...], tuple[QualityFinding, ...], int]:
@@ -174,7 +180,7 @@ def validate_prices(
     # splits and adjusted discontinuities both require review before use.
     for previous, current in zip(bars, bars[1:], strict=False):
         ratio = current.open / previous.close
-        if ratio <= Decimal("0.6") or ratio >= Decimal("1.6"):
+        if price_ratio_is_discontinuous(ratio):
             flag("CORPORATE_ACTION_DISCONTINUITY", session=current.session)
     return tuple(bars), tuple(findings), len(rows)
 
