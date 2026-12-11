@@ -171,13 +171,19 @@ def _canonical_value(value: Decimal) -> Decimal:
 def canonical_ema(values: Sequence[Decimal], period: int) -> Decimal | None:
     """Return the final EMA of an ordered series of finite signed decimal inputs."""
     _validate_ema_inputs(values, period)
-    if period == 1 and values:
+    if len(values) < period:
+        return None
+    if period == 1:
         # Alpha is one, so only the final input can affect the output.
         return _canonical_value(values[-1])
+    working_values, scale = _working_ema_inputs(values)
     result = None
-    for state in _ema_states(values, period):
+    for state in _ema_recurrence(working_values, period):
         result = state
-    return result
+    assert result is not None
+    # Intermediate states can exceed Decimal's representable magnitude after
+    # rescaling, even when the final output is representable.
+    return _shift(result, scale) if scale else result
 
 
 def _ema_states(values: Sequence[Decimal], period: int) -> Iterator[Decimal]:
@@ -187,7 +193,12 @@ def _ema_states(values: Sequence[Decimal], period: int) -> Iterator[Decimal]:
     if period == 1:
         yield from map(_canonical_value, values)
         return
+    working_values, scale = _working_ema_inputs(values)
+    for state in _ema_recurrence(working_values, period):
+        yield _shift(state, scale) if scale else state
 
+
+def _working_ema_inputs(values: Sequence[Decimal]) -> tuple[Sequence[Decimal], int]:
     nonzero = tuple(value for value in values if value)
     highest_digit = max((value.adjusted() for value in nonzero), default=0)
     lowest_digit = min((value.as_tuple().exponent for value in nonzero), default=0)
@@ -201,13 +212,17 @@ def _ema_states(values: Sequence[Decimal], period: int) -> Iterator[Decimal]:
         scale = highest_digit
         if scale:
             values = tuple(_shift(value, -scale) for value in values)
+    return values, scale
+
+
+def _ema_recurrence(values: Sequence[Decimal], period: int) -> Iterator[Decimal]:
     state = _decimal(sum((Fraction(value) for value in values[:period]), Fraction()) / period)
     alpha = Fraction(2, period + 1)
-    yield _shift(state, scale) if scale else state
+    yield state
     for value in values[period:]:
         previous = Fraction(state)
         state = _decimal(previous + alpha * (Fraction(value) - previous))
-        yield _shift(state, scale) if scale else state
+        yield state
 
 
 class EMAObservation(Contract):
