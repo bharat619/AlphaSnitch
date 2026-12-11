@@ -393,7 +393,10 @@ def observe(
             raise ValueError("Assessment is not a unique calendar session")
         if current[0].closes_at > as_of:
             reasons.append("SESSION_INCOMPLETE")
-        resolved = HistoryResolver(calendar, CutoffPolicy(daily_grace_seconds=0)).resolve(
+        policy = CutoffPolicy(daily_grace_seconds=0)
+        if fixed_window is not None:
+            policy = policy.model_copy(update={"earliest_session": fixed_window.anchor_session})
+        resolved = HistoryResolver(calendar, policy).resolve(
             meta.market,
             meta.instrument.venue,
             HistoryRequirement(timeframe="daily", minimum_bars=lookback + 1),

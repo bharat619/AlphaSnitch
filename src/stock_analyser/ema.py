@@ -28,12 +28,15 @@ from stock_analyser.indicators import (
     SMAObservation,
     SMASpec,
     _decimal,
+    _decimal_context,
     observe,
 )
 from stock_analyser.persistence.records import SnapshotReference
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 EMAValue = Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
+_MAX_WORKING_EXPONENT_SPAN = 10_000
+_UNSCALED_EXPONENT_LIMIT = 1_000
 
 
 class EMAProvenance(InputProvenance):
@@ -132,6 +135,13 @@ def ema_history_requirement(
     )
 
 
+def _shift(value: Decimal, power: int) -> Decimal:
+    if not value:
+        return Decimal(0)
+    sign, digits, exponent = value.as_tuple()
+    return Decimal((sign, digits, exponent + power))
+
+
 def canonical_ema(values: Sequence[Decimal], period: int) -> Decimal | None:
     """Return the final EMA of an ordered series of finite signed decimal inputs."""
     if type(period) is not int or period < 1:
@@ -140,12 +150,38 @@ def canonical_ema(values: Sequence[Decimal], period: int) -> Decimal | None:
         raise ValueError("EMA inputs must be finite Decimals")
     if len(values) < period:
         return None
+    if period == 1:
+        # Alpha is one, so only the final input can affect the output.
+        value = values[-1]
+        if not value:
+            return Decimal(0)
+        exponent = value.adjusted()
+        if (
+            abs(exponent) <= _UNSCALED_EXPONENT_LIMIT
+            and abs(value.as_tuple().exponent) <= _UNSCALED_EXPONENT_LIMIT
+        ):
+            return _decimal(Fraction(value))
+        return _shift(_decimal_context().plus(_shift(value, -exponent)), exponent)
+
+    nonzero = tuple(value for value in values if value)
+    highest_digit = max((value.adjusted() for value in nonzero), default=0)
+    lowest_digit = min((value.as_tuple().exponent for value in nonzero), default=0)
+    if highest_digit - lowest_digit > _MAX_WORKING_EXPONENT_SPAN:
+        raise ValueError("EMA input exponent span exceeds the exact arithmetic resource limit")
+
+    # A common power of ten preserves the recurrence and significant-digit rounding.
+    # Shift the compact Decimal representations before converting them to integers.
+    scale = 0
+    if highest_digit > _UNSCALED_EXPONENT_LIMIT or lowest_digit < -_UNSCALED_EXPONENT_LIMIT:
+        scale = highest_digit
+        if scale:
+            values = tuple(_shift(value, -scale) for value in values)
     state = _decimal(sum((Fraction(value) for value in values[:period]), Fraction()) / period)
     alpha = Fraction(2, period + 1)
     for value in values[period:]:
         previous = Fraction(state)
         state = _decimal(previous + alpha * (Fraction(value) - previous))
-    return state
+    return _shift(state, scale) if scale else state
 
 
 class EMAObservation(Contract):

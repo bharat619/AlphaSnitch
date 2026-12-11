@@ -1,12 +1,14 @@
+import json
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import ROUND_UP, Decimal, Inexact, Rounded, localcontext
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from stock_analyser.calendars import CutoffPolicy
 from stock_analyser.collection import immutable_write
 from stock_analyser.contracts import SymbolMapping
 from stock_analyser.ema import (
@@ -133,6 +135,36 @@ def test_canonical_arithmetic_accepts_signed_finite_inputs():
     assert canonical_ema((Decimal(-4), Decimal(-2)), 1) == Decimal(-2)
     assert canonical_ema((Decimal(0),) * 9, 9) == 0
     assert canonical_ema((Decimal(-1),), 9) is None
+
+
+@pytest.mark.parametrize("text", ["1e1000000", "-1e1000000", "1e-1000050", "-1e-1000050"])
+def test_period_one_keeps_extreme_finite_values(text):
+    value = Decimal(text)
+    with localcontext() as ctx:
+        ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax = 3, ROUND_UP, -2, 2
+        ctx.traps[Inexact] = ctx.traps[Rounded] = True
+        assert canonical_ema((value,), 1) == value
+        assert canonical_ema((value, Decimal(3)), 1) == 3
+
+
+def test_period_one_rounds_a_coefficient_wider_than_the_recurrence_limit():
+    assert canonical_ema((Decimal("1." + "0" * 10_000 + "1"),), 1) == 1
+
+
+@pytest.mark.parametrize("scale,sign", [(1000000, ""), (-1000050, "-")])
+def test_extreme_same_scale_retains_single_rounding_each_update(scale, sign):
+    values = tuple(Decimal(f"{sign}{value}e{scale}") for value in (1, 1, 2, 2))
+    expected = Decimal(f"{sign}1.{'6' * 49}e{scale}")
+    with localcontext() as ctx:
+        ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax = 3, ROUND_UP, -2, 2
+        ctx.traps[Inexact] = ctx.traps[Rounded] = True
+        assert canonical_ema(values, 3) == expected
+
+
+def test_impractically_wide_mixed_scales_fail_explicitly():
+    inputs = (Decimal("1e1000000"), Decimal("1e-1000050"))
+    with pytest.raises(ValueError, match="exponent span"):
+        canonical_ema(inputs, 2)
 
 
 def test_daily_presets_and_explicit_internal_periods_share_one_anchor(tmp_path):
@@ -388,22 +420,79 @@ def test_corrections_recompute_from_anchor_and_keep_original_for_offline_replay(
     later = replay_ema(original, calendar, calculated_at=original.calculated_at + timedelta(days=1))
     assert later.identity == original.identity and later.value == 3
 
+    assert replay_in_subprocess(retained, calendar) == original.semantic_bytes()
+    assert retained.read_bytes() == original_bytes
+
+
+def replay_in_subprocess(retained, calendar):
     replay_script = """
+import json
 import sys
 from datetime import timedelta
 from pathlib import Path
 
+from stock_analyser.calendars import CalendarSession
 from stock_analyser.ema import EMAObservation, replay_ema
-from stock_analyser.sma_example import sma_example_inputs
+from stock_analyser.fixtures import FixtureSessionCalendar
 
 original = EMAObservation.model_validate_json(Path(sys.argv[1]).read_bytes())
-calendar, _ = sma_example_inputs(4)
+calendar = FixtureSessionCalendar(
+    original.series.market,
+    tuple(CalendarSession.model_validate(session) for session in json.loads(sys.argv[2])),
+)
 replay = replay_ema(original, calendar, calculated_at=original.calculated_at + timedelta(days=2))
 sys.stdout.buffer.write(replay.semantic_bytes())
 """
-    replayed = subprocess.check_output([sys.executable, "-c", replay_script, str(retained)])
-    assert replayed == original.semantic_bytes()
-    assert retained.read_bytes() == original_bytes
+    sessions = json.dumps([session.model_dump(mode="json") for session in calendar.sessions])
+    return subprocess.check_output([sys.executable, "-c", replay_script, str(retained), sessions])
+
+
+def test_fixed_anchor_before_default_history_floor(tmp_path, monkeypatch):
+    fixture, rows = inputs()
+    days = (date(1989, 12, 28), date(1989, 12, 29), date(1990, 1, 2), date(1990, 1, 3))
+    market, instrument, _, _ = example_inputs()
+    instrument = instrument.model_copy(
+        update={
+            "provider_symbols": (
+                instrument.provider_symbols[0].model_copy(update={"effective_from": days[0]}),
+            )
+        }
+    )
+    sessions = []
+    for day, session, row in zip(days, fixture.sessions, rows, strict=True):
+        shift = day - session.session
+        historical = session.model_copy(
+            update={
+                "session": day,
+                "closes_at": session.closes_at + shift,
+                "opens_at": session.opens_at + shift,
+            }
+        )
+        sessions.append(historical)
+        row.update(session=day.isoformat(), timestamp=historical.closes_at.isoformat())
+    calendar = FixtureSessionCalendar(market, tuple(sessions))
+    series = declared(calendar, market_instrument=(market, instrument))
+    assert ema_history_requirement(series, calendar, days[-1]).required_bars == 4
+    monkeypatch.setattr(
+        "stock_analyser.indicator_example.CutoffPolicy",
+        lambda **options: CutoffPolicy(earliest_session=days[0], **options),
+    )
+    for count, value in ((2, None), (3, Decimal(2)), (4, Decimal(3))):
+        frozen = freeze(
+            tmp_path / str(count),
+            calendar,
+            rows[:count],
+            count,
+            minimum_bars=count,
+            market_instrument=(market, instrument),
+        )
+        result = calculate(frozen, series=series)
+        assert result.constituent_evidence.window_sessions == days[:count]
+        assert result.value == value
+        assert result.reasons == (("INSUFFICIENT_SEED_HISTORY",) if value is None else ())
+    retained = tmp_path / "pre-1990.json"
+    immutable_write(retained, result.model_dump_json().encode())
+    assert replay_in_subprocess(retained, calendar) == result.semantic_bytes()
 
 
 def test_replay_rejects_forged_value_and_snapshot_tampering(tmp_path):

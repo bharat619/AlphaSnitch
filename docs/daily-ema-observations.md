@@ -22,6 +22,11 @@ round-half-even, using the same numeric convention as ATR. Each new update uses
 the preceding canonical state. Process-wide Decimal settings and display
 rounding do not enter the calculation. The pure `canonical_ema` helper accepts
 signed finite Decimal inputs, including zero, for reuse with derived values.
+It scales extreme magnitudes before exact arithmetic. For periods greater than
+one, a span of more than 10,000 decimal places between the highest adjusted
+exponent and lowest stored exponent among nonzero inputs raises `ValueError`.
+The span limit bounds the integer calculation and does not depend on the
+absolute magnitude of similarly scaled inputs.
 
 The seed is computable on bar *N*, with zero extra warm-up bars. It is first
 publishable when the exchange session has closed and there is retained
@@ -37,8 +42,9 @@ each input price to 200 coefficient digits and a Decimal exponent from −200 to
 
 `EMASpec.history_requirement` declares *N* minimum daily split-adjusted bars.
 `ema_history_requirement` expands the request to cover the entire anchor
-through assessment span as it grows. Weekly history is resolved independently.
-The engine checks the ordered labels against the declared calendar data version
+through assessment span as it grows. The declared anchor is the inclusive
+lower bound, including for historical series before 1990. Weekly history is
+resolved independently. The engine checks the ordered labels against the declared calendar data version
 and uses the shared daily price evidence checks for each expected session.
 Weekends and exchange holidays do not introduce gaps. Shortened sessions are
 eligible once complete. Missing or duplicate expected sessions block the
