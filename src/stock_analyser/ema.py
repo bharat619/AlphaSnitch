@@ -2,7 +2,8 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
@@ -52,8 +53,7 @@ class EMAProvenance(InputProvenance):
         )
 
 
-class EMASeries(Contract):
-    specification: EMASpec
+class FixedAnchorPriceSeries(Contract):
     instrument: Instrument
     market: MarketContext
     provider: Text
@@ -69,6 +69,10 @@ class EMASeries(Contract):
     @property
     def identity(self) -> str:
         return digest(self.model_dump(mode="json"))
+
+
+class EMASeries(FixedAnchorPriceSeries):
+    specification: EMASpec
 
 
 def declare_ema_series(
@@ -91,12 +95,15 @@ def declare_ema_series(
         calendar_data_version=calendar.data_version(market, instrument.venue),
         anchor_session=anchor_session,
     )
-    _labels(series, calendar, anchor_session)
+    _fixed_price_labels(series, calendar, anchor_session, specification.max_bars)
     return series
 
 
-def _labels(
-    series: EMASeries, calendar: SessionCalendar, observed_session: date
+def _fixed_price_labels(
+    series: FixedAnchorPriceSeries,
+    calendar: SessionCalendar,
+    observed_session: date,
+    max_bars: int,
 ) -> tuple[date, ...]:
     if observed_session < series.anchor_session:
         raise ValueError("Assessment precedes fixed anchor")
@@ -114,7 +121,7 @@ def _labels(
         or labels != tuple(sorted(set(labels)))
         or labels[0] != series.anchor_session
         or labels[-1] != observed_session
-        or len(labels) > series.specification.max_bars
+        or len(labels) > max_bars
     ):
         raise ValueError("Invalid or excessive fixed-anchor session history")
     return labels
@@ -126,7 +133,7 @@ def ema_history_requirement(
     observed_session: date,
 ) -> HistoryRequirement:
     """Keep the seed floor and expand requests to the entire anchored daily span."""
-    labels = _labels(series, calendar, observed_session)
+    labels = _fixed_price_labels(series, calendar, observed_session, series.specification.max_bars)
     return HistoryRequirement(
         timeframe=series.specification.timeframe,
         minimum_bars=max(series.specification.period, len(labels)),
@@ -142,27 +149,56 @@ def _shift(value: Decimal, power: int) -> Decimal:
     return Decimal((sign, digits, exponent + power))
 
 
-def canonical_ema(values: Sequence[Decimal], period: int) -> Decimal | None:
-    """Return the final EMA of an ordered series of finite signed decimal inputs."""
+def _validate_ema_inputs(values: Sequence[Decimal], period: int) -> None:
     if type(period) is not int or period < 1:
         raise ValueError("EMA period must be a positive integer")
     if any(not isinstance(value, Decimal) or not value.is_finite() for value in values):
         raise ValueError("EMA inputs must be finite Decimals")
+
+
+def _canonical_value(value: Decimal) -> Decimal:
+    if not value:
+        return Decimal(0)
+    exponent = value.adjusted()
+    if (
+        abs(exponent) <= _UNSCALED_EXPONENT_LIMIT
+        and abs(value.as_tuple().exponent) <= _UNSCALED_EXPONENT_LIMIT
+    ):
+        return _decimal(Fraction(value))
+    return _shift(_decimal_context().plus(_shift(value, -exponent)), exponent)
+
+
+def canonical_ema(values: Sequence[Decimal], period: int) -> Decimal | None:
+    """Return the final EMA of an ordered series of finite signed decimal inputs."""
+    _validate_ema_inputs(values, period)
     if len(values) < period:
         return None
     if period == 1:
         # Alpha is one, so only the final input can affect the output.
-        value = values[-1]
-        if not value:
-            return Decimal(0)
-        exponent = value.adjusted()
-        if (
-            abs(exponent) <= _UNSCALED_EXPONENT_LIMIT
-            and abs(value.as_tuple().exponent) <= _UNSCALED_EXPONENT_LIMIT
-        ):
-            return _decimal(Fraction(value))
-        return _shift(_decimal_context().plus(_shift(value, -exponent)), exponent)
+        return _canonical_value(values[-1])
+    working_values, scale = _working_ema_inputs(values)
+    result = None
+    for state in _ema_recurrence(working_values, period):
+        result = state
+    assert result is not None
+    # Intermediate states can exceed Decimal's representable magnitude after
+    # rescaling, even when the final output is representable.
+    return _shift(result, scale) if scale else result
 
+
+def _ema_states(values: Sequence[Decimal], period: int) -> Iterator[Decimal]:
+    """Yield canonical states from the seed onward for validated inputs and period."""
+    if len(values) < period:
+        return
+    if period == 1:
+        yield from map(_canonical_value, values)
+        return
+    working_values, scale = _working_ema_inputs(values)
+    for state in _ema_recurrence(working_values, period):
+        yield _shift(state, scale) if scale else state
+
+
+def _working_ema_inputs(values: Sequence[Decimal]) -> tuple[Sequence[Decimal], int]:
     nonzero = tuple(value for value in values if value)
     highest_digit = max((value.adjusted() for value in nonzero), default=0)
     lowest_digit = min((value.as_tuple().exponent for value in nonzero), default=0)
@@ -176,12 +212,17 @@ def canonical_ema(values: Sequence[Decimal], period: int) -> Decimal | None:
         scale = highest_digit
         if scale:
             values = tuple(_shift(value, -scale) for value in values)
+    return values, scale
+
+
+def _ema_recurrence(values: Sequence[Decimal], period: int) -> Iterator[Decimal]:
     state = _decimal(sum((Fraction(value) for value in values[:period]), Fraction()) / period)
     alpha = Fraction(2, period + 1)
+    yield state
     for value in values[period:]:
         previous = Fraction(state)
         state = _decimal(previous + alpha * (Fraction(value) - previous))
-    return _shift(state, scale) if scale else state
+        yield state
 
 
 class EMAObservation(Contract):
@@ -274,6 +315,92 @@ class EMAObservation(Contract):
         return hashlib.sha256(self.semantic_bytes()).hexdigest()
 
 
+@dataclass(frozen=True)
+class _FixedCloseEvidence:
+    labels: tuple[date, ...]
+    observation: SMAObservation | None
+    closes: tuple[Decimal, ...]
+    reasons: tuple[str, ...]
+
+
+def _fixed_close_evidence(
+    snapshot: SnapshotReference,
+    series: FixedAnchorPriceSeries,
+    provenance: EMAProvenance,
+    calendar: SessionCalendar,
+    observed_session: date,
+    *,
+    as_of: datetime,
+    calculated_at: datetime,
+    limits: EMASpec,
+    minimum_bars: int,
+) -> _FixedCloseEvidence:
+    """Validate the shared daily window before reading the authenticated close rows."""
+    packet = load_snapshot(snapshot)
+    meta = packet.metadata
+    reasons = []
+    evidence = None
+    labels = ()
+    closes = ()
+    if (
+        meta.instrument != series.instrument
+        or meta.market != series.market
+        or meta.feed != series.feed
+        or any(source.provider != series.provider for source in meta.sources)
+    ):
+        reasons.append("INCOMPATIBLE_SERIES_IDENTITY")
+    if provenance.snapshot_sha256 != snapshot.sha256:
+        reasons.append("INCOMPATIBLE_PROVENANCE")
+    try:
+        labels = _fixed_price_labels(series, calendar, observed_session, limits.max_bars)
+    except (ValueError, KeyError, OverflowError):
+        reasons.append("INVALID_ANCHOR_OR_CALENDAR")
+    if labels and not reasons:
+        evidence = observe(
+            snapshot,
+            SMASpec(period=len(labels)),
+            provenance.price_provenance,
+            calendar,
+            observed_session,
+            as_of=as_of,
+            calculated_at=calculated_at,
+            fixed_window=FixedPriceWindow(
+                series.anchor_session, limits.max_input_digits, limits.max_abs_exponent
+            ),
+        )
+        assert isinstance(evidence, SMAObservation)
+        reasons.extend(evidence.reasons)
+        if evidence.window_sessions != labels:
+            reasons.append("INCOMPATIBLE_ANCHOR_HISTORY")
+    if not reasons and len(labels) >= minimum_bars:
+        assert evidence is not None
+        source = next(source for source in meta.sources if source.reference == packet.raw_reference)
+        rows = json.loads(verified(source.reference, source.sha256), parse_float=Decimal)["bars"]
+        closes = tuple(Decimal(str(rows[ref.source_row]["close"])) for ref in evidence.contributors)
+    return _FixedCloseEvidence(labels, evidence, closes, tuple(dict.fromkeys(reasons)))
+
+
+def _consumed_prefix(
+    series: FixedAnchorPriceSeries, provenance: EMAProvenance, evidence: SMAObservation
+) -> str:
+    return digest(
+        {
+            "series": series.identity,
+            "adjustment_revision": provenance.adjustment_revision,
+            "adjustment_verification_reference": provenance.adjustment_verification_reference,
+            "inputs": [
+                {
+                    "session": ref.session.isoformat(),
+                    "row_sha256": ref.row_sha256,
+                    "closes_at": ref.closes_at.isoformat(),
+                    "publication": ref.publication.model_dump(mode="json"),
+                }
+                for ref in evidence.contributors
+            ],
+        }
+    )
+
+
 def observe_ema(
     snapshot: SnapshotReference,
     series: EMASeries,
@@ -287,69 +414,28 @@ def observe_ema(
     """Recompute the complete fixed prefix using authenticated retained price evidence."""
     as_of = TypeAdapter(AwareDatetime).validate_python(as_of)
     calculated_at = TypeAdapter(AwareDatetime).validate_python(calculated_at)
-    packet = load_snapshot(snapshot)
-    meta = packet.metadata
     spec = series.specification
-    reasons = []
-    evidence = None
-    labels = ()
-    if (
-        meta.instrument != series.instrument
-        or meta.market != series.market
-        or meta.feed != series.feed
-        or any(source.provider != series.provider for source in meta.sources)
-    ):
-        reasons.append("INCOMPATIBLE_SERIES_IDENTITY")
-    if provenance.snapshot_sha256 != snapshot.sha256:
-        reasons.append("INCOMPATIBLE_PROVENANCE")
-    try:
-        labels = _labels(series, calendar, observed_session)
-    except (ValueError, KeyError, OverflowError):
-        reasons.append("INVALID_ANCHOR_OR_CALENDAR")
-    if labels and not reasons:
-        evidence = observe(
-            snapshot,
-            SMASpec(period=len(labels)),
-            provenance.price_provenance,
-            calendar,
-            observed_session,
-            as_of=as_of,
-            calculated_at=calculated_at,
-            fixed_window=FixedPriceWindow(
-                series.anchor_session, spec.max_input_digits, spec.max_abs_exponent
-            ),
-        )
-        reasons.extend(evidence.reasons)
-        if evidence.window_sessions != labels:
-            reasons.append("INCOMPATIBLE_ANCHOR_HISTORY")
-    if labels and len(labels) < spec.period:
-        reasons.append("INSUFFICIENT_SEED_HISTORY")
+    fixed = _fixed_close_evidence(
+        snapshot,
+        series,
+        provenance,
+        calendar,
+        observed_session,
+        as_of=as_of,
+        calculated_at=calculated_at,
+        limits=spec,
+        minimum_bars=spec.period,
+    )
+    reasons = fixed.reasons
+    if fixed.labels and len(fixed.labels) < spec.period:
+        reasons += ("INSUFFICIENT_SEED_HISTORY",)
     value = seed_session = prefix = available_at = None
+    evidence = fixed.observation
     if not reasons:
-        # Resolve only row positions authenticated by the shared evidence path.
-        source = next(source for source in meta.sources if source.reference == packet.raw_reference)
-        rows = json.loads(verified(source.reference, source.sha256), parse_float=Decimal)["bars"]
-        value = canonical_ema(
-            tuple(Decimal(str(rows[ref.source_row]["close"])) for ref in evidence.contributors),
-            spec.period,
-        )
-        seed_session = labels[spec.period - 1]
-        prefix = digest(
-            {
-                "series": series.identity,
-                "adjustment_revision": provenance.adjustment_revision,
-                "adjustment_verification_reference": provenance.adjustment_verification_reference,
-                "inputs": [
-                    {
-                        "session": ref.session.isoformat(),
-                        "row_sha256": ref.row_sha256,
-                        "closes_at": ref.closes_at.isoformat(),
-                        "publication": ref.publication.model_dump(mode="json"),
-                    }
-                    for ref in evidence.contributors
-                ],
-            }
-        )
+        assert evidence is not None
+        value = canonical_ema(fixed.closes, spec.period)
+        seed_session = fixed.labels[spec.period - 1]
+        prefix = _consumed_prefix(series, provenance, evidence)
         available_at = evidence.available_at
     return EMAObservation(
         series=series,

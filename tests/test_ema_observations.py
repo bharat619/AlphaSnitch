@@ -2,7 +2,7 @@ import json
 import subprocess
 import sys
 from datetime import date, timedelta
-from decimal import ROUND_UP, Decimal, Inexact, Rounded, localcontext
+from decimal import MAX_EMAX, ROUND_UP, Decimal, Inexact, Rounded, localcontext
 from pathlib import Path
 
 import pytest
@@ -149,6 +149,21 @@ def test_period_one_keeps_extreme_finite_values(text):
 
 def test_period_one_rounds_a_coefficient_wider_than_the_recurrence_limit():
     assert canonical_ema((Decimal("1." + "0" * 10_000 + "1"),), 1) == 1
+
+
+def test_period_one_requires_length_without_testing_sequence_truthiness():
+    class AmbiguousTruthSequence(tuple):
+        def __bool__(self):
+            raise ValueError("Sequence truthiness is ambiguous")
+
+    assert canonical_ema(AmbiguousTruthSequence((Decimal(1), Decimal(2))), 1) == Decimal(2)
+    assert canonical_ema(AmbiguousTruthSequence(), 1) is None
+
+
+def test_final_ema_can_be_representable_when_rescaled_seed_is_out_of_range():
+    near_max = Decimal((0, (9,) * 51, MAX_EMAX - 50))
+    smaller = Decimal((0, (1,), MAX_EMAX))
+    assert canonical_ema((near_max, near_max, smaller), 2) == Decimal((0, (4,), MAX_EMAX))
 
 
 @pytest.mark.parametrize("scale,sign", [(1000000, ""), (-1000050, "-")])

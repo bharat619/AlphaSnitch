@@ -122,6 +122,53 @@ class EMASpec(Contract):
         )
 
 
+MACDFeature = Literal["macd", "macd_signal", "macd_histogram"]
+
+
+class MACDSpec(Contract):
+    """A component of the versioned daily 12/26/9 close-based MACD."""
+
+    feature_id: MACDFeature
+    formula_version: Literal["daily-macd-12-26-9-1"] = "daily-macd-12-26-9-1"
+    implementation_version: Literal["daily-macd-1"] = "daily-macd-1"
+    ema_formula_version: Literal["sma-seed-alpha-2-over-n-plus-1"] = (
+        "sma-seed-alpha-2-over-n-plus-1"
+    )
+    numeric_version: Literal["fraction-single-round-half-even-50-1"] = (
+        "fraction-single-round-half-even-50-1"
+    )
+    fast_period: Literal[12] = 12
+    slow_period: Literal[26] = 26
+    signal_period: Literal[9] = 9
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    units: Literal["quote_currency_per_share"] = "quote_currency_per_share"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    role: Literal["informational"] = "informational"
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=(
+                self.slow_period
+                if self.feature_id == "macd"
+                else self.slow_period + self.signal_period - 1
+            ),
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+
+def daily_macd_specs() -> tuple[MACDSpec, MACDSpec, MACDSpec]:
+    return (
+        MACDSpec(feature_id="macd"),
+        MACDSpec(feature_id="macd_signal"),
+        MACDSpec(feature_id="macd_histogram"),
+    )
+
+
 def daily_ema_specs() -> tuple[EMASpec, ...]:
     return tuple(EMASpec(period=period) for period in (20, 50, 100, 200))
 
