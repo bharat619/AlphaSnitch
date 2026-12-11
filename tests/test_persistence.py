@@ -3501,8 +3501,16 @@ def test_sizing_reconciles_corporate_actions_without_recorded_executions(databas
 
 
 def test_breakout_report_replays_offline_and_preserves_ledger_history(database, tmp_path):
-    from stock_analyser.breakout_report import BreakoutReportService, render_breakout_report
+    from stock_analyser.breakout_report import (
+        BreakoutReportInputs,
+        BreakoutReportService,
+        render_breakout_report,
+    )
     from stock_analyser.breakout_report_example import example_reports
+    from stock_analyser.calendars import ExchangeCalendarAdapter
+    from stock_analyser.holding import assess_holding
+    from stock_analyser.ledger import fifo
+    from stock_analyser.reports import missing_packet_issue
 
     database.initialize()
     service = BreakoutReportService(database)
@@ -3515,6 +3523,20 @@ def test_breakout_report_replays_offline_and_preserves_ledger_history(database, 
     }
     with database.read() as repo:
         entry_inputs = repo.get_breakout_report(ids["entry-only"]).inputs
+
+    omitted = entry_inputs.model_dump(mode="json")
+    foundation = omitted["foundation"]
+    foundation["packets"] = []
+    foundation["snapshots"][0]["reference"] = str(tmp_path / "missing-snapshot")
+    issue = missing_packet_issue(entry_inputs.foundation.snapshots[0].metadata.snapshot_id)
+    with pytest.raises(ValueError, match="Missing foundation evidence packet"):
+        BreakoutReportInputs.model_validate(omitted)
+    foundation["evidence_issues"] = [issue]
+    with pytest.raises(ValueError, match="Missing foundation evidence packet"):
+        BreakoutReportInputs.model_validate(omitted)
+    foundation["report"]["availability"] = "PARTIAL"
+    assert BreakoutReportInputs.model_validate(omitted).foundation.evidence_issues == (issue,)
+
     input_path = tmp_path / "entry-inputs.json"
     input_path.write_text(entry_inputs.model_dump_json())
     cli = [sys.executable, "-m", "stock_analyser", "--data-dir", str(tmp_path / "reopened")]
@@ -3580,6 +3602,30 @@ def test_breakout_report_replays_offline_and_preserves_ledger_history(database, 
     assert closed.ledger.position.realized_pnl == Decimal("13")
     assert closed.closed_lot_history[0].holding_period.state == "OVERDUE"
 
+    # Reversing the sole buy also produces an empty ledger, without a sell.
+    prior = normal.holding
+    reversal = prior.ledger.model_copy(
+        update={
+            "as_of": prior.ledger.as_of + timedelta(days=1),
+            "revision": "reversed-buy",
+            "position": fifo([], template=next(iter(prior.ledger.buys.values()))),
+            "buys": {},
+        }
+    )
+    corrected = assess_holding(
+        prior.market,
+        reversal,
+        ExchangeCalendarAdapter(),
+        earnings_sources=prior.earnings_sources,
+        previous=prior,
+    )
+    corrected_report = reports["normal"].model_copy(
+        update={"results": normal.model_copy(update={"holding": corrected})}
+    )
+    summary = render_breakout_report(corrected_report).decode()
+    assert "Ledger position reached zero" in summary
+    assert "closed by confirmed executions" not in summary
+
     old = reports["due"]
     process = subprocess.run(
         [
@@ -3594,6 +3640,15 @@ def test_breakout_report_replays_offline_and_preserves_ledger_history(database, 
         check=True,
     )
     assert process.stdout == render_breakout_report(old, as_json=True)
+    redacted = subprocess.run(
+        [*cli, "report", "breakout-replay", ids["due"], "--json"],
+        env=env | {"TEST_NUMERIC_TOKEN": "260", "TEST_SYMBOL_TOKEN": "ACME"},
+        capture_output=True,
+        check=True,
+    )
+    parsed = json.loads(redacted.stdout)
+    assert parsed["foundation"]["packets"][0]["metadata"]["returned_bars"] == 260
+    assert parsed["holding"]["ledger"]["instrument"]["symbol"] == "[REDACTED]"
 
     with database.write() as repo:
         assert repo.put_breakout_report(old) == ids["due"]

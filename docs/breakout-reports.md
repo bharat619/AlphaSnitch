@@ -9,8 +9,9 @@ A report records the original entry cutoff, sizing cutoff and account ledger
 revision, and the holding cutoff and ledger revision. For a later holding
 assessment, pass the previous report ID and a fresh holding ledger snapshot.
 The new report records changes to quantity, deadlines, and evidence. Earlier
-reports keep their original quantities. Only confirmed ledger executions change
-the position.
+reports keep their original quantities. The ledger accounts for confirmed executions,
+corrections, and applicable corporate actions. A zero quantity can also result
+from reversing an earlier purchase.
 
 ## Compose and replay
 

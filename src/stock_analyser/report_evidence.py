@@ -13,6 +13,10 @@ from stock_analyser.contracts import Contract, MarketContext
 CALENDAR_ERRORS = {error.__name__: error for error in (ValueError, KeyError, OverflowError)}
 
 
+def _calendar_error_name(exc: Exception) -> str:
+    return next(name for name, error in CALENDAR_ERRORS.items() if isinstance(exc, error))
+
+
 class CalendarVersion(Contract):
     version: str
     error: str | None = None
@@ -73,7 +77,7 @@ class ReportEvidenceReader:
             try:
                 versions[key] = CalendarVersion(version=self.calendar.data_version(market, venue))
             except tuple(CALENDAR_ERRORS.values()) as exc:
-                versions[key] = CalendarVersion(version="", error=type(exc).__name__)
+                versions[key] = CalendarVersion(version="", error=_calendar_error_name(exc))
         record = versions[key]
         if record.error is not None:
             raise CALENDAR_ERRORS[record.error]("Retained calendar version unavailable")
@@ -92,7 +96,7 @@ class ReportEvidenceReader:
                     sessions=self.calendar.schedule(market, venue, start, end)
                 )
             except tuple(CALENDAR_ERRORS.values()) as exc:
-                schedules[key] = CalendarSchedule(sessions=(), error=type(exc).__name__)
+                schedules[key] = CalendarSchedule(sessions=(), error=_calendar_error_name(exc))
         record = schedules[key]
         if record.error is not None:
             raise CALENDAR_ERRORS[record.error]("Retained calendar schedule unavailable")

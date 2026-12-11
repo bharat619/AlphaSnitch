@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 from stock_analyser.cache import digest, load_snapshot
 from stock_analyser.calendars import SessionCalendar
 from stock_analyser.collection import encode
-from stock_analyser.contracts import Contract
+from stock_analyser.contracts import Contract, DataAvailability
 from stock_analyser.earnings import (
     EarningsAssessment,
     EarningsContext,
@@ -20,7 +20,7 @@ from stock_analyser.holding import FrozenHoldingPlan, HoldingAssessment, Holding
 from stock_analyser.ledger import HoldingLedgerSnapshot
 from stock_analyser.persistence import Database
 from stock_analyser.report_evidence import ReportEvidence, ReportEvidenceReader
-from stock_analyser.reports import ReportInput
+from stock_analyser.reports import ReportInput, missing_packet_issue
 from stock_analyser.sizing import SizingAssessment, SizingInputs, assess_sizing
 
 ReportID = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -82,6 +82,12 @@ class BreakoutReportInputs(Contract):
             for packet in self.foundation.packets
         ):
             raise ValueError("Foundation packets differ from report snapshots")
+        for snapshot_id in snapshot_metadata.keys() - set(packet_ids):
+            if (
+                self.foundation.report.availability == DataAvailability.AVAILABLE
+                or missing_packet_issue(snapshot_id) not in self.foundation.evidence_issues
+            ):
+                raise ValueError(f"Missing foundation evidence packet for {snapshot_id}")
         return self
 
 
@@ -189,20 +195,22 @@ def _outcome(label, status, failures=(), reasons=()):
     return f"- {label} — " + " · ".join(details)
 
 
+def breakout_report_payload(record: FrozenBreakoutReport) -> dict:
+    return {
+        "report_id": record.identity,
+        "report_version": record.report_version,
+        "previous_report_id": record.inputs.previous_report_id,
+        "foundation": record.inputs.foundation.model_dump(mode="json"),
+        **record.results.model_dump(mode="json"),
+    }
+
+
 def render_breakout_report(record: FrozenBreakoutReport, *, as_json: bool = False) -> bytes:
+    if as_json:
+        return encode(breakout_report_payload(record))
     label = record.identity
     foundation = record.inputs.foundation
     results = record.results
-    if as_json:
-        return encode(
-            {
-                "report_id": label,
-                "report_version": record.report_version,
-                "previous_report_id": record.inputs.previous_report_id,
-                "foundation": foundation.model_dump(mode="json"),
-                **results.model_dump(mode="json"),
-            }
-        )
     sizing = results.sizing
     risk = sizing.inputs.risk
     setup = risk.setup
@@ -275,7 +283,7 @@ def _render_holding(holding: HoldingAssessment, previous_report_id: str | None) 
     elif holding.no_exit_detected:
         lines.append("No exit condition detected")
     if position.quantity == 0 and "POSITION_CLOSED" in holding.changes:
-        lines.append("Position closed by confirmed executions")
+        lines.append("Ledger position reached zero")
     if previous_report_id:
         lines.append(f"Previous report `{previous_report_id}`")
     for lot in holding.lots:

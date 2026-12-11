@@ -901,13 +901,24 @@ def report_breakout_replay(
     as_json: bool = typer.Option(False, "--json", help="Show the structured report."),
 ) -> None:
     """Recalculate a saved Phase 2 report from retained inputs."""
-    from stock_analyser.breakout_report import BreakoutReportService, render_breakout_report
+    from stock_analyser.breakout_report import (
+        BreakoutReportService,
+        breakout_report_payload,
+        render_breakout_report,
+    )
+    from stock_analyser.collection import encode
 
     database = None
     try:
         database = report_database(ctx.obj)
         report = BreakoutReportService(database).replay(report_id)
-        typer.echo(redact(render_breakout_report(report, as_json=as_json).decode()), nl=False)
+        if as_json:
+            output = encode(
+                redact_values(breakout_report_payload(report), mask_fields=True)
+            ).decode()
+        else:
+            output = redact(render_breakout_report(report).decode())
+        typer.echo(output, nl=False)
     except Exception as exc:
         fail(exc)
     finally:
