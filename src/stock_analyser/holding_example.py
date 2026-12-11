@@ -17,10 +17,19 @@ from stock_analyser.markets import US_MARKET
 
 
 def example_steps(output: Path):
-    context, earnings_policy, earnings_sources = example_inputs()
-    stock = context.instrument
-    zone = ZoneInfo(US_MARKET.timezone)
+    previous = None
     calendar = ExchangeCalendarAdapter()
+    for name, ledger, arguments in example_step_inputs(output, US_MARKET, calendar):
+        previous = assess_holding(US_MARKET, ledger, calendar, previous=previous, **arguments)
+        yield name, previous
+
+
+def example_step_inputs(
+    output: Path, market, calendar, *, stock=None, risk_reference=None, frozen_at=None
+):
+    context, earnings_policy, earnings_sources = example_inputs()
+    stock = stock or context.instrument
+    zone = ZoneInfo(market.timezone)
     entry_id = fixture_id("holding-example:buy")
     trade_fields = dict(instrument_id=stock.instrument_id, venue=stock.venue, currency="USD")
     buy = TradeConfirmation(
@@ -52,15 +61,15 @@ def example_steps(output: Path):
     )
     plan = FrozenHoldingPlan(
         entry=ConfirmedEntry.bind(entry_id, buy),
-        frozen_at=buy.executed_at - timedelta(days=1),
-        risk_reference="synthetic://holding-walkthrough/risk-v1",
+        frozen_at=frozen_at or buy.executed_at - timedelta(days=1),
+        risk_reference=risk_reference or "synthetic://holding-walkthrough/risk-v1",
         breakout="101",
         stop="99",
         target="108",
         max_holding_sessions=20,
         close_at_or_below_breakout=False,
     )
-    sessions = calendar.schedule(US_MARKET, stock.venue, date(2026, 10, 8), date(2026, 11, 4))
+    sessions = calendar.schedule(market, stock.venue, date(2026, 10, 8), date(2026, 11, 4))
     prices = tuple(
         HoldingBar(
             instrument_id=stock.instrument_id,
@@ -117,7 +126,6 @@ def example_steps(output: Path):
         ("overdue", datetime(2026, 11, 4, 16, 5, tzinfo=zone), 2, ()),
         ("closed", final.executed_at, 3, ()),
     )
-    previous = None
     for name, as_of, count, earnings_references in steps:
         ledger = HoldingLedgerSnapshot(
             instrument=stock,
@@ -126,17 +134,16 @@ def example_steps(output: Path):
             as_of=as_of,
             revision=f"synthetic-ledger-{count}",
         )
-        previous = assess_holding(
-            US_MARKET,
+        yield (
+            name,
             ledger,
-            calendar,
-            plans=(plan,),
-            prices=prices,
-            earnings_sources=earnings_policy.sources,
-            earnings_references=earnings_references,
-            previous=previous,
+            dict(
+                plans=(plan,),
+                prices=tuple(price for price in prices if price.available_at <= as_of),
+                earnings_sources=earnings_policy.sources,
+                earnings_references=earnings_references,
+            ),
         )
-        yield name, previous
 
 
 def main():

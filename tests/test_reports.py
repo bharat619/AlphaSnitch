@@ -41,3 +41,32 @@ def test_legacy_report_stage_serialization_survives_resume_fields():
         "reason": None,
     }
     assert StageRecord.model_validate(legacy).model_dump(mode="json") == legacy
+
+
+@pytest.mark.parametrize("base_error", [ValueError, KeyError, OverflowError])
+def test_calendar_subclass_failure_records_and_replays_supported_type(base_error):
+    from datetime import date
+
+    from stock_analyser.markets import US_MARKET
+    from stock_analyser.report_evidence import ReportEvidence, ReportEvidenceReader
+
+    class CalendarUnavailable(base_error):
+        pass
+
+    class UnavailableCalendar:
+        def data_version(self, market, venue):
+            raise CalendarUnavailable("outage")
+
+        def schedule(self, market, venue, start, end):
+            raise CalendarUnavailable("outage")
+
+    evidence = ReportEvidence()
+    day = date(2026, 10, 7)
+    for reader in (
+        ReportEvidenceReader(evidence, UnavailableCalendar()),
+        ReportEvidenceReader(evidence),
+    ):
+        with pytest.raises(base_error, match="Retained calendar version unavailable"):
+            reader.data_version(US_MARKET, "XNYS")
+        with pytest.raises(base_error, match="Retained calendar schedule unavailable"):
+            reader.schedule(US_MARKET, "XNYS", day, day)

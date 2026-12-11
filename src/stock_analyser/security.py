@@ -9,6 +9,7 @@ import traceback
 from collections.abc import Mapping
 
 _SECRET_NAME = re.compile(r"key|token|secret|password|credential|authorization", re.I)
+_CREDENTIAL_FIELD = re.compile(r"api[_-]?key|token|secret|password|credential|authorization", re.I)
 _ASSIGNMENT = re.compile(
     r"(?i)([\w-]*(?:api[_-]?key|token|secret|password|credential|authorization)[\w-]*"
     r"[\"']?\s*[:=]\s*)(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;&]+)"
@@ -46,16 +47,23 @@ def redact(message: str, environ: Mapping[str, str] | None = None) -> str:
     return _ASSIGNMENT.sub(replace_assignment, message)
 
 
-def redact_values(value: object) -> object:
+def redact_values(value: object, *, mask_fields: bool = False) -> object:
     """Sanitize structured values before converting them to JSON or log text."""
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, Mapping):
-        return {key: redact_values(item) for key, item in value.items()}
+        return {
+            redact(key) if mask_fields and isinstance(key, str) else key: (
+                "[REDACTED]"
+                if mask_fields and isinstance(key, str) and _CREDENTIAL_FIELD.search(key)
+                else redact_values(item, mask_fields=mask_fields)
+            )
+            for key, item in value.items()
+        }
     if isinstance(value, tuple):
-        return tuple(redact_values(item) for item in value)
+        return tuple(redact_values(item, mask_fields=mask_fields) for item in value)
     if isinstance(value, list):
-        return [redact_values(item) for item in value]
+        return [redact_values(item, mask_fields=mask_fields) for item in value]
     return value
 
 

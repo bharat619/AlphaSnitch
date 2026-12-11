@@ -875,6 +875,57 @@ def report_regenerate(ctx: typer.Context, run_id: UUID) -> None:
             database.close()
 
 
+@report_app.command("breakout-compose")
+def report_breakout_compose(ctx: typer.Context, input_path: Path) -> None:
+    """Save a Phase 2 report from an explicit local assessment input file."""
+    from stock_analyser.breakout_report import BreakoutReportInputs, BreakoutReportService
+    from stock_analyser.calendars import ExchangeCalendarAdapter
+
+    database = None
+    try:
+        inputs = BreakoutReportInputs.model_validate_json(input_path.read_bytes())
+        database = report_database(ctx.obj)
+        database.initialize()
+        display(BreakoutReportService(database).save(inputs, ExchangeCalendarAdapter()))
+    except Exception as exc:
+        fail(exc)
+    finally:
+        if database is not None:
+            database.close()
+
+
+@report_app.command("breakout-replay")
+def report_breakout_replay(
+    ctx: typer.Context,
+    report_id: str,
+    as_json: bool = typer.Option(False, "--json", help="Show the structured report."),
+) -> None:
+    """Recalculate a saved Phase 2 report from retained inputs."""
+    from stock_analyser.breakout_report import (
+        BreakoutReportService,
+        breakout_report_payload,
+        render_breakout_report,
+    )
+    from stock_analyser.collection import encode
+
+    database = None
+    try:
+        database = report_database(ctx.obj)
+        report = BreakoutReportService(database).replay(report_id)
+        if as_json:
+            output = encode(
+                redact_values(breakout_report_payload(report), mask_fields=True)
+            ).decode()
+        else:
+            output = redact(render_breakout_report(report).decode())
+        typer.echo(output, nl=False)
+    except Exception as exc:
+        fail(exc)
+    finally:
+        if database is not None:
+            database.close()
+
+
 @app.command("collect-massive")
 def collect_massive(
     ctx: typer.Context,

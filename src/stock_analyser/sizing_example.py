@@ -27,6 +27,11 @@ def example_sizing_inputs(directory):
     setup, atr, mapping, costs, calendar = example_inputs(directory)
     stamp = setup.as_of
     risk = assess_risk(setup, atr, mapping, costs, Decimal("359.90"), calendar, calculated_at=stamp)
+    return sizing_inputs_for(risk), calendar
+
+
+def sizing_inputs_for(risk):
+    stamp = risk.setup.as_of
     classification = SectorAllocation(
         taxonomy_version=TECHNOLOGY_RULES_V1.taxonomy_version,
         source_reference="synthetic://classification",
@@ -90,7 +95,7 @@ def example_sizing_inputs(directory):
         account=account,
         terms=terms,
         policy=policy,
-    ), calendar
+    )
 
 
 def main():

@@ -32,6 +32,10 @@ from stock_analyser.security import redact_values
 ARTIFACT_NAMES = ("report.md", "report.json", "manifest.json")
 
 
+def missing_packet_issue(snapshot_id: UUID) -> str:
+    return f"Evidence packet unavailable or invalid: {snapshot_id}"
+
+
 class ReportInput(Contract):
     """Committed before touching the report destination; never recollected on retry."""
 
@@ -406,9 +410,7 @@ class ReportService:
                     raise ValueError("Evidence metadata mismatch")
                 packets.append(packet)
             except (OSError, ValueError):
-                issues.append(
-                    f"Evidence packet unavailable or invalid: {snapshot.metadata.snapshot_id}"
-                )
+                issues.append(missing_packet_issue(snapshot.metadata.snapshot_id))
         collection_manifest = None
         for artifact in artifacts:
             if artifact.name == "manifest.json" and artifact.status == "SAVED":

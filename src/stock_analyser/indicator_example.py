@@ -75,6 +75,7 @@ def freeze_example(
     minimum_bars=21,
     as_of=None,
     market_instrument=None,
+    publication_sessions=None,
 ):
     market, instrument, default_calendar, default_rows = example_inputs()
     if market_instrument is not None:
@@ -181,7 +182,7 @@ def freeze_example(
                 verified_at=s.closes_at + timedelta(minutes=10),
                 verification_reference="synthetic://publication-v1",
             )
-            for s in calendar.sessions
+            for s in (calendar.sessions if publication_sessions is None else publication_sessions)
         ),
     )
     return reference, provenance, calendar, as_of
