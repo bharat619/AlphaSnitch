@@ -18,8 +18,9 @@ from stock_analyser.contracts import (
     MarketContext,
     Text,
 )
-from stock_analyser.indicators import InputProvenance, SMAObservation, SMASpec, _decimal, observe
+from stock_analyser.indicators import InputProvenance, SMAObservation, SMASpec, observe
 from stock_analyser.persistence.records import SnapshotReference
+from stock_analyser.wilder import wilder_seed, wilder_update
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Count = Annotated[int, Field(strict=True, ge=0)]
@@ -112,9 +113,9 @@ def canonical_atr(ranges: tuple[Fraction, ...]) -> Decimal:
     """Reference seed plus one exact rational expression and one rounding per update."""
     if len(ranges) < 14 or any(value < 0 for value in ranges):
         raise ValueError("ATR requires fourteen nonnegative true ranges")
-    state = _decimal(sum(ranges[:14], Fraction()) / 14)
+    state = wilder_seed(ranges[:14], 14)
     for value in ranges[14:]:
-        state = _decimal((13 * Fraction(state) + value) / 14)
+        state = wilder_update(state, value, 14)
     return state
 
 
@@ -490,7 +491,7 @@ def observe_atr(
                 if i
             )
             if checkpoint is not None and not rejections:
-                value = _decimal((13 * Fraction(checkpoint.observation.value) + ranges[-1]) / 14)
+                value = wilder_update(checkpoint.observation.value, ranges[-1], 14)
                 mode = "CONTINUED"
             else:
                 value = canonical_atr(ranges)

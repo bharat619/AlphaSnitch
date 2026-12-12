@@ -26,6 +26,7 @@ from stock_analyser.indicators import (
     EMASpec,
     FixedPriceWindow,
     InputProvenance,
+    RSISpec,
     SMAObservation,
     SMASpec,
     _decimal,
@@ -332,7 +333,7 @@ def _fixed_close_evidence(
     *,
     as_of: datetime,
     calculated_at: datetime,
-    limits: EMASpec,
+    limits: EMASpec | RSISpec,
     minimum_bars: int,
 ) -> _FixedCloseEvidence:
     """Validate the shared daily window before reading the authenticated close rows."""
