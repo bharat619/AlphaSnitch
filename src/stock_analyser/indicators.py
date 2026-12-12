@@ -152,6 +152,34 @@ class RSISpec(Contract):
         )
 
 
+class ROCSpec(Contract):
+    """Signed percent change over N completed daily session intervals."""
+
+    feature_id: Literal["roc"] = "roc"
+    formula_version: Literal["close-percent-change-1"] = "close-percent-change-1"
+    implementation_version: Literal["daily-roc-1"] = "daily-roc-1"
+    numeric_version: Literal["fraction-half-even-50-and-2-1"] = "fraction-half-even-50-and-2-1"
+    period: Annotated[PositiveInt, Field(le=25000)] = 10
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    units: Literal["percent"] = "percent"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    display_places: Literal[2] = 2
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+    role: Literal["informational"] = "informational"
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=self.period + 1,
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+
 MACDFeature = Literal["macd", "macd_signal", "macd_histogram"]
 
 
@@ -380,37 +408,70 @@ class FixedPriceWindow:
     max_abs_exponent: int
 
 
-def observe(
+@dataclass
+class _ObservationInputs:
+    provider: str
+    calendar_data_version: str
+    prior_sessions: tuple[date, ...]
+    window_sessions: tuple[date, ...]
+    contributors: tuple[BarReference, ...]
+    availability_unknown: bool
+    reasons: list[str]
+    prices: dict[date, PriceBar]
+    volumes: dict[date, Decimal]
+
+    @property
+    def available_at(self) -> datetime | None:
+        return max((ref.first_proven_at for ref in self.contributors), default=None)
+
+
+def _bounded_price_operand(value: Decimal, limits: FixedPriceWindow | ROCSpec) -> bool:
+    parts = value.as_tuple()
+    return len(parts.digits) <= limits.max_input_digits and (
+        abs(parts.exponent) <= limits.max_abs_exponent
+    )
+
+
+def _price_failure_reasons(error: Exception, is_roc_start: bool) -> tuple[str, ...]:
+    if is_roc_start and isinstance(error, ValidationError):
+        errors = error.errors(include_url=False)
+        if any(
+            issue["loc"] == ("close",)
+            and issue["type"] == "greater_than"
+            and Decimal(str(issue["input"])).is_zero()
+            for issue in errors
+        ):
+            # PriceBar still rejects the close. Keep other OHLC failures visible.
+            return (
+                ("ZERO_DENOMINATOR",) if len(errors) == 1 else ("ZERO_DENOMINATOR", "INVALID_OHLC")
+            )
+    return ("INVALID_OHLC",)
+
+
+def _observation_inputs(
     snapshot: SnapshotReference,
-    specification: ObservationSpec | SMASpec,
+    specification: ObservationSpec | SMASpec | ROCSpec,
     provenance: InputProvenance,
     calendar: SessionCalendar,
     observed_session: date,
     *,
     as_of: datetime,
-    calculated_at: datetime,
     fixed_window: FixedPriceWindow | None = None,
-) -> Observation | SMAObservation:
-    """Validate the entire hash chain before field-local raw-row interpretation.
-
-    Integrity failures raise ValueError/OSError, never return salvaged observations.
-    Calendar failures return explicit unavailability. Future raw rows are ignored
-    only after authenticating the whole packet, and cannot contribute to t.
-    Fixed recursive windows also check their anchor and price operand bounds.
-    """
-    as_of = TypeAdapter(AwareDatetime).validate_python(as_of)
-    calculated_at = TypeAdapter(AwareDatetime).validate_python(calculated_at)
+) -> _ObservationInputs:
+    """Authenticate the packet and validate only the dependencies of the requested window."""
     packet = load_snapshot(snapshot)
     meta = packet.metadata
     spec = specification
     sma = isinstance(spec, SMASpec)
+    roc = isinstance(spec, ROCSpec)
+    strict_price_window = spec if roc else fixed_window
     if fixed_window is not None and (not sma or spec.session_offset != 0):
         raise ValueError("Fixed-anchor price evidence requires a current daily SMA window")
     volume = spec.feature_id in ("prior_mean_volume", "relative_volume")
     needs_current = spec.feature_id not in ("prior_high", "prior_mean_volume")
     lookback = (
         spec.history_requirement.required_bars - 1
-        if sma
+        if sma or roc
         else spec.volume_lookback
         if volume
         else spec.price_lookback
@@ -430,6 +491,7 @@ def observe(
         or resolution.market_configuration_version != meta.market.configuration_version
         or resolution.venue != meta.instrument.venue
         or resolution.calendar not in meta.market.calendars
+        or (roc and resolution.session_cutoff != meta.session_cutoff)
         or resolution.timezone != meta.market.timezone
         or resolution.requirement.adjustment != meta.adjustment
         or packet.response.get("retrieved_at")
@@ -479,14 +541,17 @@ def observe(
             HistoryRequirement(timeframe="daily", minimum_bars=lookback + 1),
             current[0].closes_at,
         )
-        if sma:
+        if sma or roc:
             all_sessions = tuple(p.session_end for p in resolved.periods)
             if not all_sessions or all_sessions[-1] != observed_session:
                 raise ValueError("Calendar omitted the assessment session")
             if len(all_sessions) != spec.history_requirement.required_bars:
                 reasons.append("INSUFFICIENT_HISTORY")
-            end = max(0, len(all_sessions) - spec.session_offset)
-            labels = all_sessions[max(0, end - spec.period) : end]
+            if sma:
+                end = max(0, len(all_sessions) - spec.session_offset)
+                labels = all_sessions[max(0, end - spec.period) : end]
+            else:
+                labels = all_sessions
             prior = tuple(d for d in labels if d < observed_session)
         else:
             prior = tuple(
@@ -503,8 +568,12 @@ def observe(
         )
         label_set = set(labels)
         sessions = tuple(s for s in sessions if s.session in label_set)
-        if fixed_window is not None and tuple(s.session for s in sessions) != labels:
+        if strict_price_window is not None and tuple(s.session for s in sessions) != labels:
             raise ValueError("Calendar schedule differs from the resolved price window")
+        if roc and tuple(s.closes_at for s in sessions) != tuple(
+            period.closes_at for period in resolved.periods
+        ):
+            raise ValueError("Calendar closes differ from the resolved price window")
         if any(s.closes_at > as_of for s in sessions):
             reasons.append("SESSION_INCOMPLETE")
         if volume and any(
@@ -519,7 +588,9 @@ def observe(
     if fixed_window is not None and (not labels or labels[0] != fixed_window.anchor_session):
         reasons.append("INCOMPATIBLE_ANCHOR_HISTORY")
 
+    label_set = set(labels)
     rows_by_session = {}
+    window_rows = []
     try:
         rows = json.loads(raw, parse_float=Decimal, parse_constant=Decimal)["bars"]
         if not isinstance(rows, list):
@@ -528,9 +599,13 @@ def observe(
         for index, row in enumerate(rows):
             day = date.fromisoformat(row["session"])
             rows_by_session.setdefault(day, []).append((index, row))
+            if roc and day in label_set:
+                window_rows.append(day)
     except (ValueError, TypeError, KeyError):
         rows_by_session.clear()
         reasons.append("INVALID_PAYLOAD")
+    if window_rows != sorted(window_rows):
+        reasons.append("UNORDERED_SESSIONS")
     if any(day not in rows_by_session for day in labels):
         reasons.append("INSUFFICIENT_HISTORY")
     refs, prices, volumes = [], {}, {}
@@ -545,8 +620,13 @@ def observe(
             continue
         index, row = matching[0]
         session = schedule[day]
-        if fixed_window is not None:
-            if not source.session_start <= day <= source.session_end:
+        prior_reason_count = len(reasons)
+        if strict_price_window is not None:
+            if (
+                source.session_start is None
+                or source.session_end is None
+                or not source.session_start <= day <= source.session_end
+            ):
                 reasons.append("SOURCE_SESSION_UNCOVERED")
             try:
                 symbol = meta.instrument.provider_symbol(source.provider, day)
@@ -619,23 +699,23 @@ def observe(
                         "volume": "0",
                     }
                 )
-            except (ValidationError, KeyError, TypeError):
-                reasons.append("INVALID_OHLC")
+            except (ValidationError, KeyError, TypeError) as error:
+                is_roc_start = (
+                    roc
+                    and len(labels) == lookback + 1
+                    and day == labels[0]
+                    and len(reasons) == prior_reason_count
+                )
+                reasons.extend(_price_failure_reasons(error, is_roc_start))
             else:
-                if fixed_window is not None and any(
-                    len(value.digits) > fixed_window.max_input_digits
-                    or abs(value.exponent) > fixed_window.max_abs_exponent
-                    for value in (
-                        price.open.as_tuple(),
-                        price.high.as_tuple(),
-                        price.low.as_tuple(),
-                        price.close.as_tuple(),
-                    )
+                if strict_price_window is not None and any(
+                    not _bounded_price_operand(value, strict_price_window)
+                    for value in (price.open, price.high, price.low, price.close)
                 ):
                     reasons.append("NUMERIC_RESOURCE_LIMIT")
                 else:
                     prices[day] = price
-    if fixed_window is not None:
+    if strict_price_window is not None:
         for previous, current in zip(labels, labels[1:], strict=False):
             if (
                 previous in prices
@@ -656,13 +736,20 @@ def observe(
         "DUPLICATE_SESSION",
         "UNEXPECTED_SESSION",
     }
+    reported_flags = packet.response.get("quality_flags", ())
+    if (
+        roc
+        and isinstance(reported_flags, (tuple, list))
+        and "UNORDERED_SESSIONS" not in reported_flags
+    ):
+        local_codes.add("UNORDERED_SESSIONS")
     for finding in packet.findings:
         if finding.session is not None and finding.session > observed_session:
             continue
         # The dated collection heuristic can skip rows that lack volume.
-        # Fixed windows already rechecked it on adjacent authenticated OHLC.
+        # Strict price windows already rechecked it on adjacent authenticated OHLC.
         if (
-            fixed_window is not None
+            strict_price_window is not None
             and finding.code == "CORPORATE_ACTION_DISCONTINUITY"
             and finding.row is None
             and finding.session is not None
@@ -679,6 +766,47 @@ def observe(
     if "PUBLICATION_UNVERIFIED" in {r.value for r in resolution.reasons}:
         reasons.append("PUBLICATION_UNVERIFIED")
         unknown = True
+    return _ObservationInputs(
+        source.provider, version, prior, labels, tuple(refs), unknown, reasons, prices, volumes
+    )
+
+
+def observe(
+    snapshot: SnapshotReference,
+    specification: ObservationSpec | SMASpec,
+    provenance: InputProvenance,
+    calendar: SessionCalendar,
+    observed_session: date,
+    *,
+    as_of: datetime,
+    calculated_at: datetime,
+    fixed_window: FixedPriceWindow | None = None,
+) -> Observation | SMAObservation:
+    """Validate the entire hash chain before field-local raw-row interpretation.
+
+    Integrity failures raise ValueError/OSError, never return salvaged observations.
+    Calendar failures return explicit unavailability. Future raw rows are ignored
+    only after authenticating the whole packet, and cannot contribute to t.
+    Fixed recursive windows also check their anchor and price operand bounds.
+    """
+    as_of = TypeAdapter(AwareDatetime).validate_python(as_of)
+    calculated_at = TypeAdapter(AwareDatetime).validate_python(calculated_at)
+    inputs = _observation_inputs(
+        snapshot,
+        specification,
+        provenance,
+        calendar,
+        observed_session,
+        as_of=as_of,
+        fixed_window=fixed_window,
+    )
+    meta = snapshot.metadata
+    spec = specification
+    sma = isinstance(spec, SMASpec)
+    volume = spec.feature_id in ("prior_mean_volume", "relative_volume")
+    reasons = inputs.reasons
+    labels, prior = inputs.window_sessions, inputs.prior_sessions
+    prices, volumes = inputs.prices, inputs.volumes
     value = None
     exact_sum = None
     assessment_close = None
@@ -690,6 +818,7 @@ def observe(
             if spec.session_offset == 0:
                 assessment_close = prices[observed_session].close
         elif volume:
+            lookback = spec.volume_lookback
             mean = sum((Fraction(volumes[d]) for d in prior), Fraction()) / lookback
             if spec.feature_id == "prior_mean_volume":
                 value = _decimal(mean)
@@ -726,7 +855,7 @@ def observe(
         units=spec.units,
         instrument=meta.instrument,
         market=meta.market,
-        provider=source.provider,
+        provider=inputs.provider,
         feed=meta.feed,
         price_basis=meta.adjustment,
         volume_basis=provenance.volume_adjustment,
@@ -734,14 +863,14 @@ def observe(
         snapshot_sha256=snapshot.sha256,
         provenance=provenance,
         provenance_sha256=digest(provenance.model_dump(mode="json")),
-        calendar_data_version=version,
+        calendar_data_version=inputs.calendar_data_version,
         observed_session=observed_session,
         as_of=as_of,
         calculated_at=calculated_at,
-        available_at=max((r.first_proven_at for r in refs), default=None),
-        historical_availability="unknown" if unknown else "verified",
+        available_at=inputs.available_at,
+        historical_availability="unknown" if inputs.availability_unknown else "verified",
         prior_sessions=prior,
-        contributors=tuple(refs),
+        contributors=inputs.contributors,
         status="UNAVAILABLE" if reasons else "AVAILABLE",
         reasons=tuple(dict.fromkeys(reasons)),
         value=value,
