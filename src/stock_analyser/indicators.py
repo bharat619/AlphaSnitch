@@ -16,7 +16,7 @@ from decimal import (
     localcontext,
 )
 from fractions import Fraction
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError, model_validator
@@ -26,6 +26,7 @@ from stock_analyser.calendars import CutoffPolicy, HistoryResolver, SessionCalen
 from stock_analyser.collection import price_ratio_is_discontinuous
 from stock_analyser.contracts import (
     Contract,
+    EvidenceMetadata,
     FeedCoverage,
     HistoryRequirement,
     Instrument,
@@ -180,6 +181,53 @@ class ROCSpec(Contract):
         )
 
 
+StochasticFeature = Literal["stochastic_raw_k", "stochastic_slow_k", "stochastic_slow_d"]
+
+
+class StochasticSpec(Contract):
+    """One component of the daily slow 14/3/3 stochastic oscillator."""
+
+    feature_id: StochasticFeature
+    formula_version: Literal["daily-stochastic-14-3-3-1"] = "daily-stochastic-14-3-3-1"
+    implementation_version: Literal["daily-stochastic-1"] = "daily-stochastic-1"
+    numeric_version: Literal["fraction-single-round-half-even-50-1"] = (
+        "fraction-single-round-half-even-50-1"
+    )
+    range_period: Literal[14] = 14
+    slow_k_period: Literal[3] = 3
+    slow_d_period: Literal[3] = 3
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    units: Literal["index_0_to_100"] = "index_0_to_100"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+    role: Literal["informational"] = "informational"
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        minimum = {
+            "stochastic_raw_k": self.range_period,
+            "stochastic_slow_k": self.range_period + self.slow_k_period - 1,
+            "stochastic_slow_d": self.range_period + self.slow_k_period + self.slow_d_period - 2,
+        }[self.feature_id]
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=minimum,
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+
+def daily_stochastic_specs() -> tuple[StochasticSpec, StochasticSpec, StochasticSpec]:
+    return (
+        StochasticSpec(feature_id="stochastic_raw_k"),
+        StochasticSpec(feature_id="stochastic_slow_k"),
+        StochasticSpec(feature_id="stochastic_slow_d"),
+    )
+
+
 MACDFeature = Literal["macd", "macd_signal", "macd_histogram"]
 
 
@@ -277,6 +325,47 @@ class InputProvenance(Contract):
         if len({p.session for p in self.publications}) != len(self.publications):
             raise ValueError("Duplicate publication provenance")
         return self
+
+
+class RollingPriceProvenance(Contract):
+    """Snapshot-bound split-adjustment and publication proofs for a rolling price window."""
+
+    snapshot_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    adjustment_revision: Text
+    adjustment_verification_reference: Text
+    publications: tuple[PublicationEvidence, ...] = ()
+
+    @model_validator(mode="after")
+    def unique_publications(self) -> Self:
+        if len({proof.session for proof in self.publications}) != len(self.publications):
+            raise ValueError("Duplicate publication provenance")
+        return self
+
+
+class RollingPriceSeries(Contract):
+    instrument: Instrument
+    market: MarketContext
+    provider: Text
+    feed: FeedCoverage
+    calendar_data_version: Text
+
+    @model_validator(mode="after")
+    def compatible_instrument(self) -> Self:
+        self.market.validate_instrument(self.instrument)
+        return self
+
+    def matches(self, evidence: EvidenceMetadata) -> bool:
+        return (
+            evidence.instrument == self.instrument
+            and evidence.market == self.market
+            and evidence.feed == self.feed
+            and bool(evidence.sources)
+            and all(source.provider == self.provider for source in evidence.sources)
+        )
+
+    @property
+    def identity(self) -> str:
+        return digest(self.model_dump(mode="json"))
 
 
 class BarReference(Contract):
@@ -425,7 +514,9 @@ class _ObservationInputs:
         return max((ref.first_proven_at for ref in self.contributors), default=None)
 
 
-def _bounded_price_operand(value: Decimal, limits: FixedPriceWindow | ROCSpec) -> bool:
+def _bounded_price_operand(
+    value: Decimal, limits: FixedPriceWindow | ROCSpec | StochasticSpec
+) -> bool:
     parts = value.as_tuple()
     return len(parts.digits) <= limits.max_input_digits and (
         abs(parts.exponent) <= limits.max_abs_exponent
@@ -450,8 +541,8 @@ def _price_failure_reasons(error: Exception, is_roc_start: bool) -> tuple[str, .
 
 def _observation_inputs(
     snapshot: SnapshotReference,
-    specification: ObservationSpec | SMASpec | ROCSpec,
-    provenance: InputProvenance,
+    specification: ObservationSpec | SMASpec | ROCSpec | StochasticSpec,
+    provenance: InputProvenance | RollingPriceProvenance,
     calendar: SessionCalendar,
     observed_session: date,
     *,
@@ -464,14 +555,16 @@ def _observation_inputs(
     spec = specification
     sma = isinstance(spec, SMASpec)
     roc = isinstance(spec, ROCSpec)
-    strict_price_window = spec if roc else fixed_window
+    stochastic = isinstance(spec, StochasticSpec)
+    rolling = roc or stochastic
+    strict_price_window = spec if rolling else fixed_window
     if fixed_window is not None and (not sma or spec.session_offset != 0):
         raise ValueError("Fixed-anchor price evidence requires a current daily SMA window")
     volume = spec.feature_id in ("prior_mean_volume", "relative_volume")
     needs_current = spec.feature_id not in ("prior_high", "prior_mean_volume")
     lookback = (
         spec.history_requirement.required_bars - 1
-        if sma or roc
+        if sma or rolling
         else spec.volume_lookback
         if volume
         else spec.price_lookback
@@ -491,7 +584,7 @@ def _observation_inputs(
         or resolution.market_configuration_version != meta.market.configuration_version
         or resolution.venue != meta.instrument.venue
         or resolution.calendar not in meta.market.calendars
-        or (roc and resolution.session_cutoff != meta.session_cutoff)
+        or (rolling and resolution.session_cutoff != meta.session_cutoff)
         or resolution.timezone != meta.market.timezone
         or resolution.requirement.adjustment != meta.adjustment
         or packet.response.get("retrieved_at")
@@ -514,7 +607,8 @@ def _observation_inputs(
         and (meta.market.market_id != "US" or spec.regular_session_seconds != 23400)
     ):
         reasons.append("UNSUPPORTED_SESSION_SCOPE")
-    if volume and provenance.volume_adjustment != "split_consistent":
+    volume_basis = provenance.volume_adjustment if isinstance(provenance, InputProvenance) else None
+    if volume and volume_basis != "split_consistent":
         reasons.append("UNVERIFIED_VOLUME_BASIS")
 
     sessions = ()
@@ -535,7 +629,7 @@ def _observation_inputs(
         policy = CutoffPolicy(daily_grace_seconds=0)
         if fixed_window is not None:
             policy = policy.model_copy(update={"earliest_session": fixed_window.anchor_session})
-        elif roc:
+        elif rolling:
             policy = policy.model_copy(
                 update={"earliest_session": resolution.policy.earliest_session}
             )
@@ -545,7 +639,7 @@ def _observation_inputs(
             HistoryRequirement(timeframe="daily", minimum_bars=lookback + 1),
             current[0].closes_at,
         )
-        if sma or roc:
+        if sma or rolling:
             all_sessions = tuple(p.session_end for p in resolved.periods)
             if not all_sessions or all_sessions[-1] != observed_session:
                 raise ValueError("Calendar omitted the assessment session")
@@ -574,7 +668,7 @@ def _observation_inputs(
         sessions = tuple(s for s in sessions if s.session in label_set)
         if strict_price_window is not None and tuple(s.session for s in sessions) != labels:
             raise ValueError("Calendar schedule differs from the resolved price window")
-        if roc and tuple(s.closes_at for s in sessions) != tuple(
+        if rolling and tuple(s.closes_at for s in sessions) != tuple(
             period.closes_at for period in resolved.periods
         ):
             raise ValueError("Calendar closes differ from the resolved price window")
@@ -603,7 +697,7 @@ def _observation_inputs(
         for index, row in enumerate(rows):
             day = date.fromisoformat(row["session"])
             rows_by_session.setdefault(day, []).append((index, row))
-            if roc and day in label_set:
+            if rolling and day in label_set:
                 window_rows.append(day)
     except (ValueError, TypeError, KeyError):
         rows_by_session.clear()
@@ -614,6 +708,11 @@ def _observation_inputs(
         reasons.append("INSUFFICIENT_HISTORY")
     refs, prices, volumes = [], {}, {}
     pubs = {p.session: p for p in provenance.publications}
+    retained_closes = (
+        {period.session_end: period.closes_at for period in resolution.periods}
+        if stochastic
+        else {}
+    )
     schedule = {s.session: s for s in sessions}
     unknown = not labels
     for day in labels:
@@ -641,6 +740,8 @@ def _observation_inputs(
                 or row.get("provider_symbol", source.provider_symbol) != source.provider_symbol
             ):
                 reasons.append("SYMBOL_MISMATCH")
+        if stochastic and retained_closes.get(day) != session.closes_at:
+            reasons.append("INCOMPATIBLE_RETAINED_HISTORY")
         publication = pubs.get(day)
         proven = source.retrieved_at
         if publication is None or publication.verified_at is None:
@@ -682,10 +783,7 @@ def _observation_inputs(
         except (ValueError, TypeError, KeyError):
             reasons.append("INVALID_BAR_PROVENANCE")
         if volume:
-            if (
-                row.get("volume_adjustment", provenance.volume_adjustment)
-                != provenance.volume_adjustment
-            ):
+            if row.get("volume_adjustment", volume_basis) != volume_basis:
                 reasons.append("INCOMPATIBLE_VOLUME_BASIS")
             try:
                 value = Decimal(str(row["volume"]))
@@ -742,7 +840,7 @@ def _observation_inputs(
     }
     reported_flags = packet.response.get("quality_flags", ())
     if (
-        roc
+        rolling
         and isinstance(reported_flags, (tuple, list))
         and "UNORDERED_SESSIONS" not in reported_flags
     ):

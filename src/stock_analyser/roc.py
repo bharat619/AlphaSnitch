@@ -13,7 +13,6 @@ from stock_analyser.calendars import SessionCalendar
 from stock_analyser.collection import encode
 from stock_analyser.contracts import (
     Contract,
-    EvidenceMetadata,
     FeedCoverage,
     Instrument,
     MarketContext,
@@ -21,9 +20,9 @@ from stock_analyser.contracts import (
 )
 from stock_analyser.indicators import (
     BarReference,
-    InputProvenance,
-    PublicationEvidence,
     ROCSpec,
+    RollingPriceProvenance,
+    RollingPriceSeries,
     _bounded_price_operand,
     _decimal,
     _decimal_context,
@@ -36,46 +35,12 @@ PositiveClose = Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
 ROCValue = Annotated[Decimal, Field(allow_inf_nan=False)]
 
 
-class ROCProvenance(Contract):
+class ROCProvenance(RollingPriceProvenance):
     """Snapshot-bound split adjustment and publication proofs."""
 
-    snapshot_sha256: Hash
-    adjustment_revision: Text
-    adjustment_verification_reference: Text
-    publications: tuple[PublicationEvidence, ...] = ()
 
-    @model_validator(mode="after")
-    def unique_publications(self) -> Self:
-        if len({proof.session for proof in self.publications}) != len(self.publications):
-            raise ValueError("Duplicate publication provenance")
-        return self
-
-
-class ROCSeries(Contract):
-    instrument: Instrument
-    market: MarketContext
-    provider: Text
-    feed: FeedCoverage
-    calendar_data_version: Text
+class ROCSeries(RollingPriceSeries):
     specification: ROCSpec
-
-    @model_validator(mode="after")
-    def compatible_instrument(self) -> Self:
-        self.market.validate_instrument(self.instrument)
-        return self
-
-    def matches(self, evidence: EvidenceMetadata) -> bool:
-        return (
-            evidence.instrument == self.instrument
-            and evidence.market == self.market
-            and evidence.feed == self.feed
-            and bool(evidence.sources)
-            and all(source.provider == self.provider for source in evidence.sources)
-        )
-
-    @property
-    def identity(self) -> str:
-        return digest(self.model_dump(mode="json"))
 
 
 def declare_roc_series(
@@ -246,11 +211,7 @@ def observe_roc(
         inputs = _observation_inputs(
             snapshot,
             series.specification,
-            InputProvenance(
-                snapshot_sha256=provenance.snapshot_sha256,
-                volume_adjustment="unverified",
-                publications=provenance.publications,
-            ),
+            provenance,
             calendar,
             observed_session,
             as_of=as_of,
