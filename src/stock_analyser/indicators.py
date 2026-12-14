@@ -535,6 +535,10 @@ def _observation_inputs(
         policy = CutoffPolicy(daily_grace_seconds=0)
         if fixed_window is not None:
             policy = policy.model_copy(update={"earliest_session": fixed_window.anchor_session})
+        elif roc:
+            policy = policy.model_copy(
+                update={"earliest_session": resolution.policy.earliest_session}
+            )
         resolved = HistoryResolver(calendar, policy).resolve(
             meta.market,
             meta.instrument.venue,

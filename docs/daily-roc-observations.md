@@ -6,14 +6,14 @@ explicit assessment session `t`, rate of change is
 intervals apart. Production uses 11 completed split-adjusted daily closes,
 including both endpoints, with zero extra warm-up.
 
-The calendar resolves the expected sessions ending at `t`. Weekends and
-exchange holidays contribute no inputs. Each expected session needs exactly one
-supported, valid bar with a proven availability timestamp at or before the
-cutoff. Interior closes establish continuity. The calculation itself uses the
-two endpoints. A gap or duplicate blocks the observation while that session is
-in the window. The first subsequent complete window can publish. The series
-has no lifetime anchor and the daily history requirement is independent of
-weekly history.
+The calendar resolves the expected sessions ending at `t` using the retained
+snapshot’s history floor. Weekends and exchange holidays contribute no inputs.
+Each expected session needs exactly one supported, valid bar with a proven
+availability timestamp at or before the cutoff. Interior closes establish
+continuity. The calculation itself uses the two endpoints. A gap or duplicate
+blocks the observation while that session is in the window. The first
+subsequent complete window can publish. The series has no lifetime anchor and
+the daily history requirement is independent of weekly history.
 
 ## Worked example
 

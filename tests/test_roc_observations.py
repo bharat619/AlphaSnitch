@@ -1,7 +1,7 @@
 import json
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_UP, Decimal, Inexact, Rounded, localcontext
 from pathlib import Path
 
@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from stock_analyser.cache import load_snapshot
-from stock_analyser.calendars import HistoryResolver
+from stock_analyser.calendars import CalendarSession, CutoffPolicy, HistoryResolver
 from stock_analyser.collection import encode, immutable_write
 from stock_analyser.contracts import HistoryRequirement
 from stock_analyser.fixtures import FixtureSessionCalendar
@@ -36,8 +36,8 @@ def inputs(closes):
     return calendar, rows
 
 
-def declared(calendar, spec=None):
-    market, instrument = example_inputs()[:2]
+def declared(calendar, spec=None, *, market_instrument=None):
+    market, instrument = market_instrument or example_inputs()[:2]
     route = market.route("prices")
     return declare_roc_series(instrument, market, route.provider, route.feed, calendar, spec)
 
@@ -143,6 +143,45 @@ def test_production_history_boundary_and_weekly_independence(tmp_path):
     assert complete.end_reference.session == calendar.sessions[-1].session
     assert len(complete.contributors) == 11
     assert complete.available_at == complete.as_of
+
+
+@pytest.mark.parametrize(("floor_index", "value"), [(0, Decimal(10)), (1, None)])
+def test_roc_uses_historical_floor_from_retained_packet(tmp_path, monkeypatch, floor_index, value):
+    days = (date(1989, 12, 28), date(1989, 12, 29), date(1990, 1, 2))
+    _, rows = inputs((100, 105, 110))
+    market, instrument = example_inputs()[:2]
+    symbol = instrument.provider_symbols[0].model_copy(update={"effective_from": days[0]})
+    instrument = instrument.model_copy(update={"provider_symbols": (symbol,)})
+    market_instrument = (market, instrument)
+    sessions = tuple(
+        CalendarSession(
+            session=day,
+            opens_at=datetime(day.year, day.month, day.day, 14, tzinfo=UTC),
+            closes_at=datetime(day.year, day.month, day.day, 20, tzinfo=UTC),
+        )
+        for day in days
+    )
+    for row, session in zip(rows, sessions, strict=True):
+        row.update(session=session.session.isoformat(), timestamp=session.closes_at.isoformat())
+    calendar = FixtureSessionCalendar(market, sessions)
+    floor = days[floor_index]
+    monkeypatch.setattr(
+        "stock_analyser.indicator_example.CutoffPolicy",
+        lambda **options: CutoffPolicy(earliest_session=floor, **options),
+    )
+    frozen = freeze(tmp_path, calendar, rows[floor_index:], market_instrument=market_instrument)
+    assert load_snapshot(frozen[0]).resolution.policy.earliest_session == floor
+
+    series = declared(calendar, ROCSpec(period=2), market_instrument=market_instrument)
+    result = calculate(frozen, series=series)
+    assert result.window_sessions == days[floor_index:]
+    assert result.value == value
+    if value is None:
+        assert result.reasons == ("INSUFFICIENT_HISTORY",)
+    else:
+        assert result.status == "AVAILABLE"
+        assert result.display == "+10.00%"
+        assert replay_roc(result, calendar, calculated_at=result.calculated_at) == result
 
 
 @pytest.mark.parametrize(
