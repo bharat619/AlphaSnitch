@@ -68,6 +68,31 @@ class ObservationSpec(Contract):
         }[self.feature_id]
 
 
+class PriorLevelSpec(Contract):
+    """Independent prior-session reference windows for extrema and strict pivots."""
+
+    feature_id: Literal["trailing_extrema", "strict_pivots", "latest_confirmed_pivots"]
+    formula_version: Literal["prior-levels-1"] = "prior-levels-1"
+    implementation_version: Literal["strict-wick-1"] = "strict-wick-1"
+    lookback: Literal[20] = 20
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars={
+                "trailing_extrema": self.lookback,
+                "strict_pivots": self.lookback + 1,
+                "latest_confirmed_pivots": 3,
+            }[self.feature_id],
+            adjustment=self.price_basis,
+        )
+
+
 class SMASpec(Contract):
     """A completed-close mean ending an explicit number of sessions before t."""
 
@@ -648,7 +673,12 @@ class _ObservationInputs:
 
 def _bounded_price_operand(
     value: Decimal,
-    limits: FixedPriceWindow | ROCSpec | StochasticSpec | BollingerSpec | HistoricalVolatilitySpec,
+    limits: FixedPriceWindow
+    | ROCSpec
+    | StochasticSpec
+    | BollingerSpec
+    | HistoricalVolatilitySpec
+    | PriorLevelSpec,
 ) -> bool:
     parts = value.as_tuple()
     return len(parts.digits) <= limits.max_input_digits and (
@@ -679,7 +709,8 @@ def _observation_inputs(
     | ROCSpec
     | StochasticSpec
     | BollingerSpec
-    | HistoricalVolatilitySpec,
+    | HistoricalVolatilitySpec
+    | PriorLevelSpec,
     provenance: InputProvenance | RollingPriceProvenance,
     calendar: SessionCalendar,
     observed_session: date,
@@ -693,15 +724,20 @@ def _observation_inputs(
     spec = specification
     sma = isinstance(spec, SMASpec)
     roc = isinstance(spec, ROCSpec)
-    retained_window = isinstance(spec, (StochasticSpec, BollingerSpec, HistoricalVolatilitySpec))
+    prior_level = isinstance(spec, PriorLevelSpec)
+    retained_window = isinstance(
+        spec, (StochasticSpec, BollingerSpec, HistoricalVolatilitySpec, PriorLevelSpec)
+    )
     rolling = roc or retained_window
     strict_price_window = spec if rolling else fixed_window
     if fixed_window is not None and (not sma or spec.session_offset != 0):
         raise ValueError("Fixed-anchor price evidence requires a current daily SMA window")
     volume = spec.feature_id in ("prior_mean_volume", "relative_volume")
-    needs_current = spec.feature_id not in ("prior_high", "prior_mean_volume")
+    needs_current = not prior_level and spec.feature_id not in ("prior_high", "prior_mean_volume")
     lookback = (
-        spec.history_requirement.required_bars - 1
+        spec.history_requirement.required_bars
+        if prior_level
+        else spec.history_requirement.required_bars - 1
         if sma or rolling
         else spec.volume_lookback
         if volume
@@ -762,7 +798,7 @@ def _observation_inputs(
         )
         if len(current) != 1 or current[0].session != observed_session:
             raise ValueError("Assessment is not a unique calendar session")
-        if current[0].closes_at > as_of:
+        if not prior_level and current[0].closes_at > as_of:
             reasons.append("SESSION_INCOMPLETE")
         policy = CutoffPolicy(daily_grace_seconds=0)
         if fixed_window is not None:
@@ -781,13 +817,13 @@ def _observation_inputs(
             all_sessions = tuple(p.session_end for p in resolved.periods)
             if not all_sessions or all_sessions[-1] != observed_session:
                 raise ValueError("Calendar omitted the assessment session")
-            if len(all_sessions) != spec.history_requirement.required_bars:
+            if len(all_sessions) != lookback + 1:
                 reasons.append("INSUFFICIENT_HISTORY")
             if sma:
                 end = max(0, len(all_sessions) - spec.session_offset)
                 labels = all_sessions[max(0, end - spec.period) : end]
             else:
-                labels = all_sessions
+                labels = all_sessions[:-1] if prior_level else all_sessions
             prior = tuple(d for d in labels if d < observed_session)
         else:
             prior = tuple(
@@ -807,7 +843,7 @@ def _observation_inputs(
         if strict_price_window is not None and tuple(s.session for s in sessions) != labels:
             raise ValueError("Calendar schedule differs from the resolved price window")
         if rolling and tuple(s.closes_at for s in sessions) != tuple(
-            period.closes_at for period in resolved.periods
+            period.closes_at for period in resolved.periods if period.session_end in label_set
         ):
             raise ValueError("Calendar closes differ from the resolved price window")
         if any(s.closes_at > as_of for s in sessions):
@@ -984,7 +1020,10 @@ def _observation_inputs(
     ):
         local_codes.add("UNORDERED_SESSIONS")
     for finding in packet.findings:
-        if finding.session is not None and finding.session > observed_session:
+        if finding.session is not None and (
+            finding.session > observed_session
+            or (prior_level and finding.session == observed_session)
+        ):
             continue
         # The dated collection heuristic can skip rows that lack volume.
         # Strict price windows already rechecked it on adjacent authenticated OHLC.
