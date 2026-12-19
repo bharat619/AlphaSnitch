@@ -50,6 +50,13 @@ class BollingerSeries(RollingPriceSeries):
             raise ValueError("Bollinger series requires all five daily Bollinger specifications")
         return self
 
+    @property
+    def identity(self) -> str:
+        # Instrument increments may use Decimal scientific notation in JSON.
+        # Use the same canonical context for creation and replay validation.
+        with localcontext(_decimal_context()):
+            return super().identity
+
 
 def declare_bollinger_series(
     instrument: Instrument,

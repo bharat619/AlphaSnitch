@@ -15,7 +15,7 @@ from stock_analyser.bollinger import (
     observe_bollinger,
     replay_bollinger,
 )
-from stock_analyser.cache import load_snapshot
+from stock_analyser.cache import digest, load_snapshot
 from stock_analyser.calendars import HistoryResolver
 from stock_analyser.collection import encode, immutable_write
 from stock_analyser.contracts import HistoryRequirement
@@ -201,6 +201,40 @@ def test_irrational_sqrt_and_ambient_context(tmp_path):
         ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax, ctx.capitals = 3, ROUND_UP, -2, 2, 0
         ctx.traps[Inexact] = ctx.traps[Rounded] = True
         assert assess(frozen).identity == result.identity
+
+
+@pytest.mark.parametrize("restrict_context", [False, True])
+def test_series_identity_with_scientific_notation_instrument_increment(tmp_path, restrict_context):
+    calendar, rows = owner_inputs()
+    market, instrument = example_inputs()[:2]
+    instrument = instrument.model_copy(update={"quantity_increment": Decimal("1E-7")})
+    frozen = freeze(tmp_path, calendar, rows[:20], market_instrument=(market, instrument))
+    route = market.route("prices")
+    series = declare_bollinger_series(instrument, market, route.provider, route.feed, calendar)
+    original = assess(frozen, series=series)
+    serialized = original.model_dump_json()
+    assert original.series_sha256 == series.identity == digest(series.model_dump(mode="json"))
+    assert values(original) == (0, 2, 4, 2, Decimal("0.75"))
+
+    with localcontext() as ctx:
+        ctx.capitals = 0
+        if restrict_context:
+            ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax = 3, ROUND_UP, -2, 2
+            ctx.traps[Inexact] = ctx.traps[Rounded] = True
+        declared = declare_bollinger_series(
+            instrument, market, route.provider, route.feed, calendar
+        )
+        assert declared.identity == original.series_sha256
+        restored = BollingerObservation.model_validate_json(serialized)
+        observed = assess(frozen, series=declared)
+        replayed = replay_bollinger(
+            restored, calendar, calculated_at=original.calculated_at + timedelta(days=1)
+        )
+        for variant in (restored, observed, replayed):
+            assert variant.series.identity == original.series_sha256
+            assert variant.identity == original.identity
+            assert variant.semantic_bytes() == original.semantic_bytes()
+        assert BollingerObservation.model_validate_json(observed.model_dump_json()) == observed
 
 
 def test_spread_below_published_band_resolution(tmp_path):
