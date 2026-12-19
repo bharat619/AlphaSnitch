@@ -228,6 +228,65 @@ def daily_stochastic_specs() -> tuple[StochasticSpec, StochasticSpec, Stochastic
     )
 
 
+BollingerFeature = Literal[
+    "bollinger_lower",
+    "bollinger_middle",
+    "bollinger_upper",
+    "bollinger_width",
+    "bollinger_position",
+]
+
+
+class BollingerSpec(Contract):
+    """One component of the daily SMA20 population-standard-deviation bands."""
+
+    feature_id: BollingerFeature
+    formula_version: Literal["sma20-population-2sigma-1"] = "sma20-population-2sigma-1"
+    implementation_version: Literal["daily-bollinger-1"] = "daily-bollinger-1"
+    numeric_version: Literal["fraction-variance-decimal-sqrt-half-even-50-1"] = (
+        "fraction-variance-decimal-sqrt-half-even-50-1"
+    )
+    period: Literal[20] = 20
+    multiplier: Literal[2] = 2
+    ddof: Literal[0] = 0
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+    role: Literal["informational"] = "informational"
+
+    @property
+    def units(self) -> str:
+        return (
+            "ratio"
+            if self.feature_id in ("bollinger_width", "bollinger_position")
+            else "quote_currency"
+        )
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=self.period,
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+
+def daily_bollinger_specs() -> tuple[
+    BollingerSpec, BollingerSpec, BollingerSpec, BollingerSpec, BollingerSpec
+]:
+    return (
+        BollingerSpec(feature_id="bollinger_lower"),
+        BollingerSpec(feature_id="bollinger_middle"),
+        BollingerSpec(feature_id="bollinger_upper"),
+        BollingerSpec(feature_id="bollinger_width"),
+        BollingerSpec(feature_id="bollinger_position"),
+    )
+
+
 MACDFeature = Literal["macd", "macd_signal", "macd_histogram"]
 
 
@@ -515,7 +574,7 @@ class _ObservationInputs:
 
 
 def _bounded_price_operand(
-    value: Decimal, limits: FixedPriceWindow | ROCSpec | StochasticSpec
+    value: Decimal, limits: FixedPriceWindow | ROCSpec | StochasticSpec | BollingerSpec
 ) -> bool:
     parts = value.as_tuple()
     return len(parts.digits) <= limits.max_input_digits and (
@@ -541,7 +600,7 @@ def _price_failure_reasons(error: Exception, is_roc_start: bool) -> tuple[str, .
 
 def _observation_inputs(
     snapshot: SnapshotReference,
-    specification: ObservationSpec | SMASpec | ROCSpec | StochasticSpec,
+    specification: ObservationSpec | SMASpec | ROCSpec | StochasticSpec | BollingerSpec,
     provenance: InputProvenance | RollingPriceProvenance,
     calendar: SessionCalendar,
     observed_session: date,
@@ -555,8 +614,8 @@ def _observation_inputs(
     spec = specification
     sma = isinstance(spec, SMASpec)
     roc = isinstance(spec, ROCSpec)
-    stochastic = isinstance(spec, StochasticSpec)
-    rolling = roc or stochastic
+    retained_window = isinstance(spec, (StochasticSpec, BollingerSpec))
+    rolling = roc or retained_window
     strict_price_window = spec if rolling else fixed_window
     if fixed_window is not None and (not sma or spec.session_offset != 0):
         raise ValueError("Fixed-anchor price evidence requires a current daily SMA window")
@@ -710,7 +769,7 @@ def _observation_inputs(
     pubs = {p.session: p for p in provenance.publications}
     retained_closes = (
         {period.session_end: period.closes_at for period in resolution.periods}
-        if stochastic
+        if retained_window
         else {}
     )
     schedule = {s.session: s for s in sessions}
@@ -740,7 +799,7 @@ def _observation_inputs(
                 or row.get("provider_symbol", source.provider_symbol) != source.provider_symbol
             ):
                 reasons.append("SYMBOL_MISMATCH")
-        if stochastic and retained_closes.get(day) != session.closes_at:
+        if retained_window and retained_closes.get(day) != session.closes_at:
             reasons.append("INCOMPATIBLE_RETAINED_HISTORY")
         publication = pubs.get(day)
         proven = source.retrieved_at
