@@ -287,6 +287,79 @@ def daily_bollinger_specs() -> tuple[
     )
 
 
+class AnnualizationProfile(Contract):
+    """Explicit versioned annualization inputs for a market configuration."""
+
+    market_id: Text
+    market_configuration_version: Text
+    strategy_profile: Text
+    profile_id: Text
+    revision: Text
+    sessions_per_year: PositiveInt
+
+
+US_VOLATILITY_PROFILE = AnnualizationProfile(
+    market_id="US",
+    market_configuration_version="us-2",
+    strategy_profile="us-swing-1",
+    profile_id="us-daily-volatility",
+    revision="1",
+    sessions_per_year=252,
+)
+
+
+class HistoricalVolatilitySpec(Contract):
+    """Annualized sample dispersion of twenty daily close-to-close log returns."""
+
+    feature_id: Literal["historical_volatility"] = "historical_volatility"
+    formula_version: Literal["daily-log-return-sample-20-1"] = "daily-log-return-sample-20-1"
+    implementation_version: Literal["daily-volatility-1"] = "daily-volatility-1"
+    numeric_version: Literal["fraction-log512-variance-sqrt512-half-even-50-1"] = (
+        "fraction-log512-variance-sqrt512-half-even-50-1"
+    )
+    period: Literal[20] = 20
+    ddof: Literal[1] = 1
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    units: Literal["fraction"] = "fraction"
+    warmup_bars: Literal[0] = 0
+    digits: Literal[50] = 50
+    guard_digits: Literal[512] = 512
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+    role: Literal["informational"] = "informational"
+    annualization_profile: AnnualizationProfile | None = None
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=self.period + 1,
+            warmup_bars=self.warmup_bars,
+            adjustment=self.price_basis,
+        )
+
+    def profile_reason(self, market: MarketContext) -> str | None:
+        profile = self.annualization_profile
+        if profile is None:
+            return "MISSING_ANNUALIZATION_PROFILE"
+        if profile != US_VOLATILITY_PROFILE:
+            return "UNSUPPORTED_ANNUALIZATION_PROFILE"
+        if (
+            profile.market_id != market.market_id
+            or profile.market_configuration_version != market.configuration_version
+            or profile.strategy_profile != market.strategy_profile
+        ):
+            return "INCOMPATIBLE_ANNUALIZATION_PROFILE"
+        return None
+
+
+def daily_historical_volatility_spec(
+    profile: AnnualizationProfile | None = None,
+) -> HistoricalVolatilitySpec:
+    return HistoricalVolatilitySpec(annualization_profile=profile)
+
+
 MACDFeature = Literal["macd", "macd_signal", "macd_histogram"]
 
 
@@ -574,7 +647,8 @@ class _ObservationInputs:
 
 
 def _bounded_price_operand(
-    value: Decimal, limits: FixedPriceWindow | ROCSpec | StochasticSpec | BollingerSpec
+    value: Decimal,
+    limits: FixedPriceWindow | ROCSpec | StochasticSpec | BollingerSpec | HistoricalVolatilitySpec,
 ) -> bool:
     parts = value.as_tuple()
     return len(parts.digits) <= limits.max_input_digits and (
@@ -600,7 +674,12 @@ def _price_failure_reasons(error: Exception, is_roc_start: bool) -> tuple[str, .
 
 def _observation_inputs(
     snapshot: SnapshotReference,
-    specification: ObservationSpec | SMASpec | ROCSpec | StochasticSpec | BollingerSpec,
+    specification: ObservationSpec
+    | SMASpec
+    | ROCSpec
+    | StochasticSpec
+    | BollingerSpec
+    | HistoricalVolatilitySpec,
     provenance: InputProvenance | RollingPriceProvenance,
     calendar: SessionCalendar,
     observed_session: date,
@@ -614,7 +693,7 @@ def _observation_inputs(
     spec = specification
     sma = isinstance(spec, SMASpec)
     roc = isinstance(spec, ROCSpec)
-    retained_window = isinstance(spec, (StochasticSpec, BollingerSpec))
+    retained_window = isinstance(spec, (StochasticSpec, BollingerSpec, HistoricalVolatilitySpec))
     rolling = roc or retained_window
     strict_price_window = spec if rolling else fixed_window
     if fixed_window is not None and (not sma or spec.session_offset != 0):
