@@ -76,6 +76,7 @@ def freeze_example(
     as_of=None,
     market_instrument=None,
     publication_sessions=None,
+    policy=None,
 ):
     market, instrument, default_calendar, default_rows = example_inputs()
     if market_instrument is not None:
@@ -85,7 +86,8 @@ def freeze_example(
     as_of = as_of or datetime(2026, 10, 30, 21, tzinfo=UTC)
     resolution = HistoryResolver(
         calendar,
-        CutoffPolicy(
+        policy
+        or CutoffPolicy(
             daily_grace_seconds=0,
             publication_timing="synthetic",
         ),

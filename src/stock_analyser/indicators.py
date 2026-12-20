@@ -717,6 +717,7 @@ def _observation_inputs(
     *,
     as_of: datetime,
     fixed_window: FixedPriceWindow | None = None,
+    strict_sma: bool = False,
 ) -> _ObservationInputs:
     """Authenticate the packet and validate only the dependencies of the requested window."""
     packet = load_snapshot(snapshot)
@@ -728,8 +729,17 @@ def _observation_inputs(
     retained_window = isinstance(
         spec, (StochasticSpec, BollingerSpec, HistoricalVolatilitySpec, PriorLevelSpec)
     )
+    if strict_sma and (not sma or fixed_window is not None):
+        raise ValueError("Strict SMA validation requires a nonrecursive SMA")
+    retained_window = retained_window or strict_sma
     rolling = roc or retained_window
-    strict_price_window = spec if rolling else fixed_window
+    strict_price_window = (
+        PriorLevelSpec(feature_id="trailing_extrema")
+        if strict_sma
+        else spec
+        if rolling
+        else fixed_window
+    )
     if fixed_window is not None and (not sma or spec.session_offset != 0):
         raise ValueError("Fixed-anchor price evidence requires a current daily SMA window")
     volume = spec.feature_id in ("prior_mean_volume", "relative_volume")
@@ -1060,6 +1070,7 @@ def observe(
     as_of: datetime,
     calculated_at: datetime,
     fixed_window: FixedPriceWindow | None = None,
+    strict_sma: bool = False,
 ) -> Observation | SMAObservation:
     """Validate the entire hash chain before field-local raw-row interpretation.
 
@@ -1078,6 +1089,7 @@ def observe(
         observed_session,
         as_of=as_of,
         fixed_window=fixed_window,
+        strict_sma=strict_sma,
     )
     meta = snapshot.metadata
     spec = specification
