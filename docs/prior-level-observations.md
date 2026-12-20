@@ -52,8 +52,9 @@ high pivot. Flat input produces an available empty pivot component once warmed
 up. Repeated extrema retain both dates. With tolerance 0.10, chronological high
 pivots 10.00, 10.08, 10.16 form two groups anchored at 10.00 and 10.16. A pivot
 10.10 can join 10.00 exactly at the boundary; 10.11 cannot. Where 10.00 and 10.20
-are existing anchors, 10.10 joins 10.00. The calculations use exact rational
-price distances, independent of Decimal context precision.
+are existing anchors, 10.10 joins 10.00. The calculations use a bounded exact Decimal subtraction for price distances,
+independent of the caller’s Decimal context. Even compact tolerances with very
+large positive or negative exponents are compared directly as Decimals.
 
 ## Persistence and scope
 
@@ -63,7 +64,9 @@ provenance, specification, parameters, series, row identities, wicks, roles and
 available/evaluation/calculation times are explicit. `semantic_bytes()` and
 `identity` include all assessment evidence except calculation-run time.
 `replay_prior_levels` authenticates retained source bytes and verifies equality
-against a recalculation. Corrected or extended snapshots have different lineage.
+against a recalculation. Restoration also verifies derived extrema, strict pivots,
+group membership, parameters and the consistency of retained proof across windows.
+Corrected or extended snapshots have different lineage.
 Availability reasons distinguish missing, duplicate, invalid and unproven inputs.
 Known packet publication blockers continue to block; verified assertions are
 bound to the exact snapshot. Calendar holidays are skipped by the expected

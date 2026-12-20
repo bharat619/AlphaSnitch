@@ -1,11 +1,12 @@
 import subprocess
 import sys
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, Rounded, localcontext
 
 import pytest
 from pydantic import ValidationError
 
+from stock_analyser.cache import digest
 from stock_analyser.fixtures import FixtureSessionCalendar
 from stock_analyser.indicator_example import example_inputs, freeze_example
 from stock_analyser.indicators import RollingPriceProvenance
@@ -296,3 +297,71 @@ def test_left_context_is_independent_of_trailing_extrema(tmp_path):
     assert result.trailing_extrema.status == "AVAILABLE"
     assert result.strict_pivots.status == "UNAVAILABLE"
     assert "INVALID_OHLC" in result.strict_pivots.reasons
+
+
+@pytest.mark.parametrize(
+    ("tolerance", "counts"), [("1e100000000", (3,)), ("1e-100000000", (2, 1)), ("0.10", (3,))]
+)
+def test_compact_extreme_tolerance_under_hostile_context(tmp_path, tolerance, counts):
+    data = fixture()
+    for index, high in ((2, "10.00"), (4, "10.00"), (6, "10.10")):
+        data[3][index]["high"] = high
+    for index in (1, 3, 5, 7):
+        data[3][index]["high"] = "9.5"
+    with localcontext() as context:
+        context.prec = 1
+        context.Emax = 1
+        context.Emin = -1
+        context.traps[Inexact] = True
+        context.traps[Rounded] = True
+        result = assess(tmp_path, data, 21, tolerance=tolerance)
+        restored = PriorLevelObservation.model_validate_json(result.model_dump_json())
+    assert tuple(g.touch_count for g in restored.strict_pivots.groups if g.side == "high") == counts
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "touch_count",
+        "knowable",
+        "extrema",
+        "pivot_role",
+        "group_anchor",
+        "group_cutoff",
+        "proof",
+        "overlap",
+        "parameters",
+    ],
+)
+def test_restore_rejects_inconsistent_derived_evidence(tmp_path, mutation):
+    data = fixture()
+    data[3][5]["high"] = "12"
+    data[3][10]["high"] = "12.08"
+    original = assess(tmp_path, data, 21, tolerance="0.10")
+    payload = original.model_dump(mode="json")
+    pivots = payload["strict_pivots"]
+    extrema = payload["trailing_extrema"]
+    if mutation == "touch_count":
+        pivots["groups"][0]["touch_count"] = -17
+    elif mutation == "knowable":
+        pivots["pivots"][0]["first_knowable_at"] = "1970-01-01T00:00:00Z"
+    elif mutation == "extrema":
+        extrema["extrema"] = []
+    elif mutation == "pivot_role":
+        pivots["pivots"][0]["left"] = pivots["pivots"][0]["right"]
+    elif mutation == "group_anchor":
+        pivots["groups"][0]["anchor_price"] = "12.08"
+    elif mutation == "group_cutoff":
+        pivots["groups"][0]["as_of"] = "1970-01-01T00:00:00Z"
+    elif mutation == "proof":
+        extrema["contributors"][0]["publication"] = None
+        extrema["wicks"][0]["reference"]["publication"] = None
+    elif mutation == "overlap":
+        # Alter a non-extreme wick so the trailing component alone remains internally valid.
+        extrema["wicks"][0]["high"] = "10.01"
+    else:
+        payload["series"]["parameters"]["tolerance"] = "0"
+        payload["parameters_sha256"] = digest(payload["series"]["parameters"])
+        payload["series_sha256"] = digest(payload["series"])
+    with pytest.raises(ValidationError):
+        PriorLevelObservation.model_validate(payload)

@@ -2,8 +2,7 @@
 
 import hashlib
 from datetime import date, datetime
-from decimal import Decimal
-from fractions import Fraction
+from decimal import Context, Decimal, localcontext
 from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, Field, TypeAdapter, field_validator, model_validator
@@ -17,6 +16,7 @@ from stock_analyser.indicators import (
     PriorLevelSpec,
     RollingPriceProvenance,
     RollingPriceSeries,
+    _bounded_price_operand,
     _observation_inputs,
     _ObservationInputs,
 )
@@ -92,9 +92,28 @@ class PivotGroup(Contract):
     anchor_price: Price
     anchor_session: date
     members: tuple[Pivot, ...]
-    touch_count: int
+    touch_count: Annotated[int, Field(strict=True, gt=0)]
     assessed_session: date
     as_of: AwareDatetime
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        sessions = tuple(member.origin.session for member in self.members)
+        if (
+            self.touch_count != len(self.members)
+            or not self.members
+            or sessions != tuple(sorted(set(sessions)))
+            or self.anchor_session != sessions[0]
+            or self.anchor_price != self.members[0].price
+            or any(
+                member.side != self.side
+                or member.first_knowable_at > self.as_of
+                or member.right.session >= self.assessed_session
+                for member in self.members
+            )
+        ):
+            raise ValueError("Pivot group members differ from the stated anchor, touches or cutoff")
+        return self
 
 
 class PriorLevelComponent(Contract):
@@ -119,11 +138,45 @@ class PriorLevelComponent(Contract):
                 raise ValueError("Available prior-level window requires proven inputs")
             if (
                 len(self.window_sessions) != self.specification.history_requirement.required_bars
+                or self.window_sessions != tuple(sorted(set(self.window_sessions)))
                 or tuple(wick.reference for wick in self.wicks) != self.contributors
                 or tuple(ref.session for ref in self.contributors) != self.window_sessions
                 or max(ref.first_proven_at for ref in self.contributors) != self.available_at
             ):
                 raise ValueError("Inconsistent prior-level window")
+            for wick in self.wicks:
+                ref = wick.reference
+                if (
+                    wick.high < wick.low
+                    or not all(
+                        _bounded_price_operand(price, self.specification)
+                        for price in (wick.high, wick.low)
+                    )
+                    or ref.publication is None
+                    or ref.publication.session != ref.session
+                    or ref.publication.verified_at is None
+                    or ref.publication.verified_at < ref.closes_at
+                    or ref.retrieved_at < ref.closes_at
+                    or ref.first_proven_at
+                    != max(ref.closes_at, ref.retrieved_at, ref.publication.verified_at)
+                ):
+                    raise ValueError("Invalid retained wick or publication proof")
+            feature = self.specification.feature_id
+            if feature == "trailing_extrema":
+                if self.extrema != _extrema(self.wicks) or self.pivots or self.groups:
+                    raise ValueError("Trailing extrema differ from retained wicks")
+            elif (
+                self.extrema
+                or self.pivots != _pivots(self.wicks)
+                or (feature == "latest_confirmed_pivots" and self.groups)
+            ):
+                raise ValueError("Strict pivot evidence differs from retained wicks")
+            if feature == "strict_pivots":
+                members = tuple(member for group in self.groups for member in group.members)
+                if len(members) != len(self.pivots) or any(
+                    members.count(pivot) != 1 for pivot in self.pivots
+                ):
+                    raise ValueError("Pivot groups must partition the eligible pivots")
         elif (
             not self.reasons
             or self.available_at is not None
@@ -158,19 +211,50 @@ class PriorLevelObservation(Contract):
             raise ValueError("Prior-level provenance hash mismatch")
         if self.calculated_at < self.as_of:
             raise ValueError("Calculation precedes cutoff")
+        publications = {proof.session: proof for proof in self.provenance.publications}
+        metadata = self.snapshot.metadata
+        sources = {(source.sha256, source.retrieved_at): source for source in metadata.sources}
+        available_windows: list[tuple[WickInput, ...]] = []
         for name in ("trailing_extrema", "strict_pivots", "latest_confirmed_pivots"):
             part = getattr(self, name)
             if part.specification.feature_id != name:
                 raise ValueError("Prior-level component specification mismatch")
-            if part.status == "AVAILABLE" and (
+            if part.status != "AVAILABLE":
+                continue
+            if (
                 part.available_at > self.as_of
                 or part.window_sessions[-1] >= self.observed_session
-                or part.window_sessions != tuple(sorted(set(part.window_sessions)))
-                or not self.series.matches(self.snapshot.metadata)
+                or not self.series.matches(metadata)
+                or metadata.timeframe != part.specification.timeframe
+                or metadata.adjustment != part.specification.price_basis
                 or self.provenance.snapshot_sha256 != self.snapshot.sha256
                 or self.calendar_data_version != self.series.calendar_data_version
             ):
                 raise ValueError("Incompatible prior-level evidence")
+            row_identities = set()
+            for ref in part.contributors:
+                source = sources.get((ref.source_sha256, ref.retrieved_at))
+                row_identity = (ref.source_sha256, ref.source_row)
+                if (
+                    ref.publication != publications.get(ref.session)
+                    or source is None
+                    or source.session_start is None
+                    or source.session_end is None
+                    or not source.session_start <= ref.session <= source.session_end
+                    or ref.source_row < 0
+                    or row_identity in row_identities
+                ):
+                    raise ValueError("Prior-level contributor differs from retained provenance")
+                row_identities.add(row_identity)
+            if name == "strict_pivots" and part.groups != _groups(
+                part.pivots, self.series.parameters.tolerance, self.observed_session, self.as_of
+            ):
+                raise ValueError("Pivot groups differ from retained pivots and parameters")
+            for previous in available_windows:
+                common = min(len(previous), len(part.wicks))
+                if previous[-common:] != part.wicks[-common:]:
+                    raise ValueError("Prior-level windows disagree on common trailing evidence")
+            available_windows.append(part.wicks)
         return self
 
     def semantic_bytes(self) -> bytes:
@@ -237,8 +321,13 @@ def _groups(
         eligible = []
         for index, members in enumerate(groups):
             anchor = members[0]
-            distance = abs(Fraction(pivot.price) - Fraction(anchor.price))
-            if pivot.side == anchor.side and distance <= Fraction(tolerance):
+            if pivot.side != anchor.side:
+                continue
+            # Validated prices have at most 200 digits and exponent magnitude 200.
+            # Their subtraction needs at most 600 digits, independent of tolerance.
+            with localcontext(Context(prec=600, Emin=-999999, Emax=999999, clamp=0)):
+                distance = (pivot.price - anchor.price).copy_abs()
+            if distance <= tolerance:
                 eligible.append((distance, anchor.origin.session, index))
         if eligible:
             groups[min(eligible)[2]].append(pivot)
