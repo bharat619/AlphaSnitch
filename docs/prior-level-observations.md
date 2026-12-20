@@ -62,7 +62,10 @@ The returned frozen contract serializes through `model_dump_json` and can be
 restored with `PriorLevelObservation.model_validate_json`. Retained snapshot,
 provenance, specification, parameters, series, row identities, wicks, roles and
 available/evaluation/calculation times are explicit. `semantic_bytes()` and
-`identity` include all assessment evidence except calculation-run time.
+`identity` include all assessment evidence except calculation-run time. Decimal
+JSON strings use uppercase exponent notation consistently, including tolerance,
+wick prices, instrument precision and numeric row-reference hashing, independent
+of the calling process’s Decimal context.
 `replay_prior_levels` authenticates retained source bytes and verifies equality
 against a recalculation. Restoration also verifies derived extrema, strict pivots,
 group membership, parameters and the consistency of retained proof across windows.

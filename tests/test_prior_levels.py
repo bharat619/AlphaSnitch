@@ -365,3 +365,67 @@ def test_restore_rejects_inconsistent_derived_evidence(tmp_path, mutation):
         payload["series_sha256"] = digest(payload["series"])
     with pytest.raises(ValidationError):
         PriorLevelObservation.model_validate(payload)
+
+
+@pytest.mark.parametrize("creation_capitals", [0, 1])
+def test_decimal_serialization_is_context_independent(tmp_path, creation_capitals):
+    market, instrument, calendar, rows, route = fixture()
+    instrument = instrument.model_copy(
+        update={"price_increment": Decimal("2e-8"), "quantity_increment": Decimal("1e-7")}
+    )
+    # Numeric JSON (not just decimal strings) must give stable input-row hashes.
+    rows[5].update(high="12", low=1e-8)
+    rows[10].update(high="12.00000001", low=2e-8)
+    rows[19].update(high="13", low="3e-8")
+    data = market, instrument, calendar, rows, route
+    with localcontext() as context:
+        context.capitals = creation_capitals
+        original = assess(
+            tmp_path, data, 21, tolerance="1e-8", market_instrument=(market, instrument)
+        )
+        assert all(
+            component.status == "AVAILABLE"
+            for component in (
+                original.trailing_extrema,
+                original.strict_pivots,
+                original.latest_confirmed_pivots,
+            )
+        )
+        assert original.strict_pivots.wicks[5].low == Decimal("1e-8")
+        assert any(pivot.price == Decimal("1e-8") for pivot in original.strict_pivots.pivots)
+        encoded = original.model_dump_json()
+        semantic = original.semantic_bytes()
+        identity = original.identity
+        series_identity = original.series.identity
+        parameter_bytes = original.series.parameters.model_dump_json()
+        component_bytes = original.strict_pivots.model_dump_json()
+    with localcontext() as context:
+        context.capitals = 1 - creation_capitals
+        restored = PriorLevelObservation.model_validate_json(encoded)
+        replay = replay_prior_levels(restored, calendar, calculated_at=original.calculated_at)
+        assert restored.model_dump_json() == replay.model_dump_json() == encoded
+        assert original.semantic_bytes() == replay.semantic_bytes() == semantic
+        assert original.identity == replay.identity == identity
+        assert original.series.identity == replay.series.identity == series_identity
+        assert restored.series.parameters.model_dump_json() == parameter_bytes
+        assert restored.strict_pivots.model_dump_json() == component_bytes
+    assert "1E-8" in encoded and "2E-8" in encoded
+    assert (
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from stock_analyser.prior_levels import "
+                "PriorLevelObservation, replay_prior_levels; "
+                "import sys; sys.path.insert(0, 'tests'); "
+                "from test_prior_levels import fixture; "
+                "obs = PriorLevelObservation.model_validate_json(sys.stdin.read()); "
+                "print(replay_prior_levels(obs, fixture()[2], calculated_at=obs.as_of).identity)",
+            ],
+            input=encoded,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        == identity
+    )

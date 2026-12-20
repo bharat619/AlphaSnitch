@@ -2,10 +2,18 @@
 
 import hashlib
 from datetime import date, datetime
-from decimal import Context, Decimal, localcontext
+from decimal import Decimal, localcontext
 from typing import Annotated, Literal, Self
 
-from pydantic import AwareDatetime, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    PlainSerializer,
+    TypeAdapter,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from stock_analyser.cache import digest
 from stock_analyser.calendars import SessionCalendar
@@ -17,18 +25,28 @@ from stock_analyser.indicators import (
     RollingPriceProvenance,
     RollingPriceSeries,
     _bounded_price_operand,
+    _decimal_context,
     _observation_inputs,
     _ObservationInputs,
 )
 from stock_analyser.persistence.records import SnapshotReference
 
+
+def _canonical_decimal(value: Decimal) -> str:
+    with localcontext(_decimal_context()):
+        return str(value)
+
+
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Price = Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
+ExactDecimal = Annotated[
+    Decimal, PlainSerializer(_canonical_decimal, return_type=str, when_used="json")
+]
+Price = Annotated[ExactDecimal, Field(gt=0, allow_inf_nan=False)]
 Side = Literal["high", "low"]
 
 
 class PriorLevelParameters(Contract):
-    tolerance: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)] = Decimal(0)
+    tolerance: Annotated[ExactDecimal, Field(ge=0, allow_inf_nan=False)] = Decimal(0)
     tolerance_units: Literal["split_adjusted_quote_currency"] = "split_adjusted_quote_currency"
     grouping_version: Literal["fixed-earliest-anchor-1"] = "fixed-earliest-anchor-1"
     left_bars: Literal[1] = 1
@@ -45,6 +63,12 @@ class PriorLevelParameters(Contract):
 
 class PriorLevelSeries(RollingPriceSeries):
     parameters: PriorLevelParameters = PriorLevelParameters()
+
+    @model_serializer(mode="wrap", when_used="json")
+    def canonical_json(self, handler):
+        # The inherited series identity includes instrument precision fields.
+        with localcontext(_decimal_context()):
+            return handler(self)
 
 
 def declare_prior_level_series(
@@ -257,6 +281,12 @@ class PriorLevelObservation(Contract):
             available_windows.append(part.wicks)
         return self
 
+    @model_serializer(mode="wrap", when_used="json")
+    def canonical_json(self, handler):
+        # Snapshot metadata also embeds the instrument, including precision fields.
+        with localcontext(_decimal_context()):
+            return handler(self)
+
     def semantic_bytes(self) -> bytes:
         return encode(self.model_dump(mode="json", exclude={"calculated_at"}))
 
@@ -325,7 +355,7 @@ def _groups(
                 continue
             # Validated prices have at most 200 digits and exponent magnitude 200.
             # Their subtraction needs at most 600 digits, independent of tolerance.
-            with localcontext(Context(prec=600, Emin=-999999, Emax=999999, clamp=0)):
+            with localcontext(_decimal_context(600)):
                 distance = (pivot.price - anchor.price).copy_abs()
             if distance <= tolerance:
                 eligible.append((distance, anchor.origin.session, index))
@@ -363,9 +393,12 @@ def observe_prior_levels(
     parts = {}
     for feature in ("trailing_extrema", "strict_pivots", "latest_confirmed_pivots"):
         spec = PriorLevelSpec(feature_id=feature)
-        inputs = _observation_inputs(
-            snapshot, spec, provenance, calendar, observed_session, as_of=as_of
-        )
+        # Raw numeric JSON fields are parsed to Decimal by the shared validator.
+        # Keep their row-reference hashes canonical without changing older detectors.
+        with localcontext(_decimal_context()):
+            inputs = _observation_inputs(
+                snapshot, spec, provenance, calendar, observed_session, as_of=as_of
+            )
         reasons = inputs.reasons
         if not series.matches(snapshot.metadata):
             reasons.append("INCOMPATIBLE_SERIES_IDENTITY")
