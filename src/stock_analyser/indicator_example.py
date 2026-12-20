@@ -76,6 +76,7 @@ def freeze_example(
     as_of=None,
     market_instrument=None,
     publication_sessions=None,
+    earliest_session=date(1990, 1, 1),
 ):
     market, instrument, default_calendar, default_rows = example_inputs()
     if market_instrument is not None:
@@ -88,6 +89,7 @@ def freeze_example(
         CutoffPolicy(
             daily_grace_seconds=0,
             publication_timing="synthetic",
+            earliest_session=earliest_session,
         ),
     ).resolve(
         market,

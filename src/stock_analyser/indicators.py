@@ -93,6 +93,29 @@ class PriorLevelSpec(Contract):
         )
 
 
+class ReversalSpec(Contract):
+    """Strict causal reversal, with a completed prefix ending at the decision session."""
+
+    feature_id: Literal["causal_reversal"] = "causal_reversal"
+    formula_version: Literal["causal-reversal-1"] = "causal-reversal-1"
+    implementation_version: Literal["strict-wick-close-1"] = "strict-wick-close-1"
+    timeframe: Literal["daily"] = "daily"
+    price_basis: Literal["split"] = "split"
+    trend_bars: Literal[3] = 3
+    expiry_sessions: Literal[3] = 3
+    followup_sessions: Annotated[int, Field(strict=True, ge=0, le=3)] = 0
+    max_input_digits: Literal[200] = 200
+    max_abs_exponent: Literal[200] = 200
+
+    @property
+    def history_requirement(self) -> HistoryRequirement:
+        return HistoryRequirement(
+            timeframe=self.timeframe,
+            minimum_bars=self.trend_bars + 1 + self.followup_sessions,
+            adjustment=self.price_basis,
+        )
+
+
 class SMASpec(Contract):
     """A completed-close mean ending an explicit number of sessions before t."""
 
@@ -678,7 +701,8 @@ def _bounded_price_operand(
     | StochasticSpec
     | BollingerSpec
     | HistoricalVolatilitySpec
-    | PriorLevelSpec,
+    | PriorLevelSpec
+    | ReversalSpec,
 ) -> bool:
     parts = value.as_tuple()
     return len(parts.digits) <= limits.max_input_digits and (
@@ -710,7 +734,8 @@ def _observation_inputs(
     | StochasticSpec
     | BollingerSpec
     | HistoricalVolatilitySpec
-    | PriorLevelSpec,
+    | PriorLevelSpec
+    | ReversalSpec,
     provenance: InputProvenance | RollingPriceProvenance,
     calendar: SessionCalendar,
     observed_session: date,
@@ -726,7 +751,8 @@ def _observation_inputs(
     roc = isinstance(spec, ROCSpec)
     prior_level = isinstance(spec, PriorLevelSpec)
     retained_window = isinstance(
-        spec, (StochasticSpec, BollingerSpec, HistoricalVolatilitySpec, PriorLevelSpec)
+        spec,
+        (StochasticSpec, BollingerSpec, HistoricalVolatilitySpec, PriorLevelSpec, ReversalSpec),
     )
     rolling = roc or retained_window
     strict_price_window = spec if rolling else fixed_window
