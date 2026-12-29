@@ -455,3 +455,106 @@ def test_archive_requires_intermediate_session(tmp_path, blocked):
     del payload["transitions"][1]
     with pytest.raises(ValidationError):
         PullbackObservation.model_validate_json(json.dumps(payload))
+
+
+def test_contradictory_archived_outcomes(tmp_path):
+    result = assess(tmp_path, fixture(), 201)
+    assert result.state == "CONFIRMED"
+
+    def reject(payload):
+        with pytest.raises(ValidationError):
+            PullbackObservation.model_validate_json(json.dumps(payload))
+
+    payload = result.model_dump(mode="json")
+    last = payload["steps"][-1]
+    last.update(bar=None, reference=None, reasons=["MISSING_SESSION"])
+    payload["transitions"][-1].update(
+        state="INSUFFICIENT_EVIDENCE", reasons=last["reasons"], first_proven_at=None
+    )
+    reject(payload)
+
+    payload = result.model_dump(mode="json")
+    payload["zone_component"].update(
+        status="UNAVAILABLE", reasons=["MISSING_SESSION"], wicks=[], extrema=[], available_at=None
+    )
+    payload.update(
+        zone=None,
+        steps=[],
+        transitions=[
+            dict(
+                state="INSUFFICIENT_EVIDENCE",
+                reasons=["MISSING_SESSION"],
+                session=payload["candidate_session"],
+            )
+        ],
+    )
+    reject(payload)
+
+    payload = result.model_dump(mode="json")
+    fast = payload["steps"][-1]["trend"]["observations"][0]
+    fast.update(exact_sum=dict(numerator="1", denominator="1"), value="0.02")
+    payload["transitions"][-1].update(state="INVALIDATED", reasons=["TREND_BROKEN"])
+    reject(payload)
+
+    # A positive slow average can still imply a negative sum for the other 150 days.
+    payload = result.model_dump(mode="json")
+    slow = payload["steps"][-1]["trend"]["observations"][1]
+    slow.update(exact_sum=dict(numerator="10000", denominator="1"), value="50")
+    reject(payload)
+
+
+@pytest.mark.parametrize("mutation", ["hash", "order"])
+def test_consistent_but_impossible_row_claims(tmp_path, mutation):
+    payload = assess(tmp_path, fixture(), 201).model_dump(mode="json")
+    for step in [payload["prior_trend"], *payload["steps"]]:
+        for observation in step["trend"]["observations"]:
+            for ref in observation["contributors"]:
+                if mutation == "hash" and ref["source_row"] == 170:
+                    ref["row_sha256"] = "x"
+                if mutation == "order" and ref["source_row"] in (170, 171):
+                    ref["source_row"] = 341 - ref["source_row"]
+    with pytest.raises(ValidationError):
+        PullbackObservation.model_validate_json(json.dumps(payload))
+
+
+def test_archive_disallows_steps_after_failed_prerequisite(tmp_path):
+    data = fixture()
+    data[3][199].update(close="270", low="269")
+    failed = assess(tmp_path, data, 201)
+    assert failed.state == "WAITING" and not failed.steps
+    next_candidate = observe_pullback(
+        failed.snapshot,
+        failed.series,
+        failed.provenance,
+        data[2],
+        failed.assessed_session,
+        failed.assessed_session,
+        as_of=failed.as_of,
+        calculated_at=failed.as_of,
+    )
+    payload = failed.model_dump(mode="json")
+    payload["steps"].append(next_candidate.prior_trend.model_dump(mode="json"))
+    with pytest.raises(ValidationError):
+        PullbackObservation.model_validate_json(json.dumps(payload))
+
+
+def test_independent_zone_blocker_round_trip(tmp_path):
+    data = fixture()
+    original = assess(tmp_path, data, 201)
+    series = original.series.model_copy(update={"calendar_data_version": "other"})
+    blocked = observe_pullback(
+        original.snapshot,
+        series,
+        original.provenance,
+        data[2],
+        original.candidate_session,
+        original.assessed_session,
+        as_of=original.as_of,
+        calculated_at=original.as_of,
+    )
+    assert blocked.prior_trend.trend.confirmed
+    assert blocked.reasons == ("INCOMPATIBLE_CALENDAR_VERSION",)
+    restored = PullbackObservation.model_validate_json(blocked.model_dump_json())
+    assert (
+        replay_pullback(restored, data[2], calculated_at=blocked.as_of).identity == blocked.identity
+    )

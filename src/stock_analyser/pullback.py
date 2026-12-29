@@ -1,8 +1,11 @@
 """Descriptive, candidate-addressed daily pullback evidence and offline replay."""
 
 import hashlib
+import re
 from datetime import date, datetime
 from decimal import Decimal, localcontext
+from fractions import Fraction
+from itertools import pairwise
 from typing import Literal, Self
 
 from pydantic import AwareDatetime, TypeAdapter, model_serializer, model_validator
@@ -86,8 +89,11 @@ class SessionEvidence(Contract):
         fast, slow, _ = self.trend.observations
         if any(o.observed_session != self.session for o in self.trend.observations):
             raise ValueError("Trend session differs from pullback evidence")
-        if any(reason not in self.reasons for o in self.trend.observations for reason in o.reasons):
-            raise ValueError("Pullback evidence omits trend blockers")
+        # A strict one-session input repeats the current, unshifted trend checks.
+        # Every blocker from that input is already present in the trend windows.
+        blockers = {reason for o in self.trend.observations for reason in o.reasons}
+        if blockers != set(self.reasons):
+            raise ValueError("Pullback blockers differ from scoped trend evidence")
         if (
             fast.status == slow.status == "AVAILABLE"
             and fast.assessment_close != slow.assessment_close
@@ -228,7 +234,7 @@ class PullbackObservation(Contract):
         if (
             not events
             or events != self.transitions
-            or (self.steps and len(events) != len(self.steps))
+            or (self.steps and tuple(event.session for event in events) != dates)
             or (events[-1].state == "WAITING_CONFIRMATION" and dates[-1] != self.assessed_session)
         ):
             raise ValueError("Pullback transitions differ from retained evidence")
@@ -245,6 +251,9 @@ class PullbackObservation(Contract):
             if self.steps or zone.contributors:
                 raise ValueError("Missing pullback history")
             return
+
+        if self.steps and (self.zone is None or prior.reasons or not prior.trend.confirmed):
+            raise ValueError("Traversal continues after a blocked or failed prerequisite")
 
         # The slow window retains exchange labels even for missing or invalid rows.
         # Append exactly one traversed session before slicing each new window.
@@ -276,6 +285,16 @@ class PullbackObservation(Contract):
             raise ValueError("Missing trend provider in snapshot")
         if self.zone and calendar_version != self.series.calendar_data_version:
             raise ValueError("Zone and trend calendar versions differ")
+        # A proven current SMA50 covers every one of the prior twenty wicks.
+        # The declared series and calendar binding are specific to prior levels.
+        if prior.trend.observations[0].status == "AVAILABLE":
+            blockers = set()
+            if not self.series.matches(meta):
+                blockers.add("INCOMPATIBLE_SERIES_IDENTITY")
+            if calendar_version != self.series.calendar_data_version:
+                blockers.add("INCOMPATIBLE_CALENDAR_VERSION")
+            if set(zone.reasons) != blockers:
+                raise ValueError("Zone blockers contradict proven prior inputs")
         for step in steps:
             if step is not prior:
                 history = (*history, step.session)
@@ -331,6 +350,47 @@ class PullbackObservation(Contract):
         ):
             raise ValueError("Prior bar differs from zone wicks")
 
+        self._validate_sums(steps)
+
+    def _validate_sums(self, steps: tuple[SessionEvidence, ...]) -> None:
+        """Bound exact window sums and their differences using only retained prices."""
+        limits = self.zone_component.specification
+        scale = 10**limits.max_abs_exponent
+        default = (Fraction(1, scale), (10**limits.max_input_digits - 1) * scale)
+        bounds = {
+            w.reference.session: (Fraction(w.low), Fraction(w.high))
+            for w in self.zone_component.wicks
+        }
+        windows = [(set(), Fraction())]
+        for step in steps:
+            for observation in step.trend.observations:
+                if observation.status != "AVAILABLE":
+                    continue
+                close = observation.assessment_close
+                if close is not None:
+                    if not _bounded_price_operand(close, limits):
+                        raise ValueError("Assessment close exceeds scoped price limits")
+                    price = Fraction(close)
+                    low, high = bounds.get(step.session, default)
+                    if not low <= price <= high:
+                        raise ValueError("Assessment close differs from retained wick")
+                    bounds[step.session] = (price, price)
+                total = observation.exact_sum.fraction()
+                if scale % total.denominator:
+                    raise ValueError("Trend sum exceeds scoped price precision")
+                windows.append((set(observation.window_sessions), total))
+
+        # Common dates cancel, so even overlapping or lagged sums constrain each other.
+        def minimum_difference(left, right):
+            return sum(bounds.get(day, default)[0] for day in left - right) - sum(
+                bounds.get(day, default)[1] for day in right - left
+            )
+
+        for left, total in windows:
+            for right, other in windows:
+                if total - other < minimum_difference(left, right):
+                    raise ValueError("Trend sums contradict retained prices")
+
     def _retained_rows(self, steps: tuple[SessionEvidence, ...]) -> dict[date, BarReference]:
         """Check shared rows once, including partial evidence retained by blocked windows."""
         sources = {(s.sha256, s.retrieved_at): s for s in self.snapshot.metadata.sources}
@@ -344,7 +404,17 @@ class PullbackObservation(Contract):
                 references[day] for day in window.window_sessions if day in references
             ):
                 raise ValueError("Overlapping windows disagree on retained rows")
+            if len(window.contributors) == len(window.window_sessions) and (
+                "MISSING_SESSION" in window.reasons or "DUPLICATE_SESSION" in window.reasons
+            ):
+                raise ValueError("Missing or duplicate session has a retained unique row")
             if window.status == "AVAILABLE":
+                if any(
+                    previous.source_sha256 == current.source_sha256
+                    and previous.source_row >= current.source_row
+                    for previous, current in pairwise(window.contributors)
+                ):
+                    raise ValueError("Retained source rows differ from exchange order")
                 required.update(window.window_sessions)
         if required and self.provenance.snapshot_sha256 != self.snapshot.sha256:
             raise ValueError("Incompatible price provenance")
@@ -361,6 +431,7 @@ class PullbackObservation(Contract):
                 source is None
                 or source.provider != provider
                 or ref.source_row < 0
+                or not re.fullmatch(r"[a-f0-9]{64}", ref.row_sha256)
                 or ref.publication != publication
                 or ref.first_proven_at != proven
             ):
