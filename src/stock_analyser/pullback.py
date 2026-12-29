@@ -17,6 +17,7 @@ from stock_analyser.indicators import (
     InputProvenance,
     RollingPriceProvenance,
     SMASpec,
+    _bounded_price_operand,
     _decimal_context,
     _observation_inputs,
     daily_trend_specs,
@@ -82,10 +83,16 @@ class SessionEvidence(Contract):
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
+        fast, slow, _ = self.trend.observations
         if any(o.observed_session != self.session for o in self.trend.observations):
             raise ValueError("Trend session differs from pullback evidence")
         if any(reason not in self.reasons for o in self.trend.observations for reason in o.reasons):
             raise ValueError("Pullback evidence omits trend blockers")
+        if (
+            fast.status == slow.status == "AVAILABLE"
+            and fast.assessment_close != slow.assessment_close
+        ):
+            raise ValueError("Current trend windows disagree on the assessment close")
         if self.reasons and (self.bar is not None or self.reference is not None):
             raise ValueError("Unavailable pullback inputs cannot expose a decisive bar")
         if not self.reasons:
@@ -95,8 +102,8 @@ class SessionEvidence(Contract):
                 self.bar.session != self.session
                 or self.reference.session != self.session
                 or self.reference.closes_at != self.closes_at
-                or self.bar.close != self.trend.observations[0].assessment_close
-                or self.reference != self.trend.observations[0].contributors[-1]
+                or self.bar.close != fast.assessment_close
+                or self.reference != fast.contributors[-1]
             ):
                 raise ValueError("Bar differs from trend evidence")
         return self
@@ -216,61 +223,7 @@ class PullbackObservation(Contract):
             or (dates and (dates[0] != self.candidate_session or dates[-1] > self.assessed_session))
         ):
             raise ValueError("Inconsistent pullback traversal")
-        if self.prior_trend and (
-            not self.zone_component.window_sessions
-            or self.prior_trend.session != self.zone_component.window_sessions[-1]
-        ):
-            raise ValueError("Prior trend differs from zone endpoint")
-        meta = self.snapshot.metadata
-        sources = {(source.sha256, source.retrieved_at): source for source in meta.sources}
-        publications = {p.session: p for p in self.provenance.publications}
-        refs = (
-            list(self.zone_component.contributors)
-            if self.zone_component.status == "AVAILABLE"
-            else []
-        )
-        if refs and (
-            not self.series.matches(meta)
-            or self.provenance.snapshot_sha256 != self.snapshot.sha256
-            or self.zone_component.window_sessions[-1] >= self.candidate_session
-        ):
-            raise ValueError("Incompatible retained zone identity")
-        for step in (*((self.prior_trend,) if self.prior_trend else ()), *self.steps):
-            for observation in step.trend.observations:
-                if (
-                    observation.snapshot_sha256 != self.snapshot.sha256
-                    or observation.snapshot_id != meta.snapshot_id
-                    or observation.instrument != meta.instrument
-                    or observation.market != meta.market
-                    or observation.feed != meta.feed
-                    or observation.as_of != self.as_of
-                    or observation.calculated_at != self.calculated_at
-                    or observation.provenance.publications != self.provenance.publications
-                    or observation.provenance.snapshot_sha256 != self.provenance.snapshot_sha256
-                    or observation.specification_sha256
-                    != digest(observation.specification.model_dump(mode="json"))
-                ):
-                    raise ValueError("Incompatible scoped trend lineage")
-                if observation.status == "AVAILABLE":
-                    refs.extend(observation.contributors)
-        for ref in refs:
-            source = sources.get((ref.source_sha256, ref.retrieved_at))
-            publication = publications.get(ref.session)
-            if (
-                source is None
-                or source.session_start is None
-                or source.session_end is None
-                or not source.session_start <= ref.session <= source.session_end
-                or publication is None
-                or publication != ref.publication
-                or publication.verified_at is None
-                or publication.verified_at < ref.closes_at
-                or ref.retrieved_at < ref.closes_at
-                or ref.first_proven_at
-                != max(ref.closes_at, ref.retrieved_at, publication.verified_at)
-                or ref.first_proven_at > self.as_of
-            ):
-                raise ValueError("Incompatible retained row proof")
+        self._validate_windows()
         events = _derive(self.prior_trend, self.zone_component, self.steps, self.candidate_session)
         if (
             not events
@@ -282,6 +235,147 @@ class PullbackObservation(Contract):
         if any(event.first_proven_at and event.first_proven_at > self.as_of for event in events):
             raise ValueError("Pullback event precedes its proof")
         return self
+
+    def _validate_windows(self) -> None:
+        zone = self.zone_component
+        prior = self.prior_trend
+        if bool(zone.window_sessions) != (prior is not None):
+            raise ValueError("Prior trend differs from zone history")
+        if prior is None:
+            if self.steps or zone.contributors:
+                raise ValueError("Missing pullback history")
+            return
+
+        # The slow window retains exchange labels even for missing or invalid rows.
+        # Append exactly one traversed session before slicing each new window.
+        history = prior.trend.observations[1].window_sessions
+        if (
+            not history
+            or history != tuple(sorted(set(history)))
+            or history[-1] != prior.session
+            or prior.session >= self.candidate_session
+            or history[-zone.specification.lookback :] != zone.window_sessions
+        ):
+            raise ValueError("Prior trend differs from retained exchange history")
+        meta = self.snapshot.metadata
+        if self.zone and (
+            not self.series.matches(meta)
+            or self.provenance.snapshot_sha256 != self.snapshot.sha256
+            or meta.timeframe != self.specification.timeframe
+            or meta.adjustment != self.specification.price_basis
+            or zone.available_at > self.as_of
+        ):
+            raise ValueError("Incompatible retained zone identity")
+        provenance = _trend_provenance(self.provenance)
+        provenance_hash = digest(provenance.model_dump(mode="json"))
+        steps = (prior, *self.steps)
+        references = self._retained_rows(steps)
+        calendar_version = prior.trend.observations[0].calendar_data_version
+        provider = prior.trend.observations[0].provider
+        if provider not in {source.provider for source in meta.sources}:
+            raise ValueError("Missing trend provider in snapshot")
+        if self.zone and calendar_version != self.series.calendar_data_version:
+            raise ValueError("Zone and trend calendar versions differ")
+        for step in steps:
+            if step is not prior:
+                history = (*history, step.session)
+            for observation in step.trend.observations:
+                spec = observation.specification
+                end = max(0, len(history) - spec.session_offset)
+                expected = history[max(0, end - spec.period) : end]
+                if (
+                    observation.window_sessions != expected
+                    or observation.prior_sessions != tuple(d for d in expected if d < step.session)
+                    or observation.snapshot_sha256 != self.snapshot.sha256
+                    or observation.snapshot_id != meta.snapshot_id
+                    or observation.instrument != meta.instrument
+                    or observation.market != meta.market
+                    or observation.feed != meta.feed
+                    or observation.provider != provider
+                    or observation.price_basis != meta.adjustment
+                    or observation.volume_basis != provenance.volume_adjustment
+                    or observation.units != spec.units
+                    or observation.as_of != self.as_of
+                    or observation.calculated_at != self.calculated_at
+                    or observation.provenance != provenance
+                    or observation.provenance_sha256 != provenance_hash
+                    or observation.specification_sha256 != digest(spec.model_dump(mode="json"))
+                    or observation.calendar_data_version != calendar_version
+                    or (
+                        observation.status == "AVAILABLE"
+                        and (
+                            observation.historical_availability != "verified"
+                            or observation.price_basis != spec.price_basis
+                            or meta.timeframe != spec.timeframe
+                        )
+                    )
+                    or observation.available_at
+                    != max((ref.first_proven_at for ref in observation.contributors), default=None)
+                ):
+                    raise ValueError("Incompatible scoped trend lineage or window")
+            current = references.get(step.session)
+            if current and current.closes_at != step.closes_at:
+                raise ValueError("Session close differs from retained row proof")
+            if step.bar and (
+                step.bar.volume != 0
+                or any(
+                    not _bounded_price_operand(value, zone.specification)
+                    for value in (step.bar.open, step.bar.high, step.bar.low, step.bar.close)
+                )
+            ):
+                raise ValueError("Decisive bar differs from scoped price inputs")
+        if (
+            prior.bar
+            and zone.wicks
+            and (prior.bar.low != zone.wicks[-1].low or prior.bar.high != zone.wicks[-1].high)
+        ):
+            raise ValueError("Prior bar differs from zone wicks")
+
+    def _retained_rows(self, steps: tuple[SessionEvidence, ...]) -> dict[date, BarReference]:
+        """Check shared rows once, including partial evidence retained by blocked windows."""
+        sources = {(s.sha256, s.retrieved_at): s for s in self.snapshot.metadata.sources}
+        publications = {p.session: p for p in self.provenance.publications}
+        trends = tuple(o for step in steps for o in step.trend.observations)
+        windows = (self.zone_component, *trends)
+        references = {ref.session: ref for window in windows for ref in window.contributors}
+        required = set()
+        for window in windows:
+            if window.contributors != tuple(
+                references[day] for day in window.window_sessions if day in references
+            ):
+                raise ValueError("Overlapping windows disagree on retained rows")
+            if window.status == "AVAILABLE":
+                required.update(window.window_sessions)
+        if required and self.provenance.snapshot_sha256 != self.snapshot.sha256:
+            raise ValueError("Incompatible price provenance")
+        identities = {(ref.source_sha256, ref.source_row) for ref in references.values()}
+        if len(identities) != len(references):
+            raise ValueError("Multiple sessions claim the same source row")
+        provider = trends[0].provider
+        for ref in references.values():
+            source = sources.get((ref.source_sha256, ref.retrieved_at))
+            publication = publications.get(ref.session)
+            verified = publication.verified_at if publication else None
+            proven = max(ref.closes_at, ref.retrieved_at, verified or ref.closes_at)
+            if (
+                source is None
+                or source.provider != provider
+                or ref.source_row < 0
+                or ref.publication != publication
+                or ref.first_proven_at != proven
+            ):
+                raise ValueError("Incompatible retained row identity or proof")
+            if ref.session in required and (
+                source.session_start is None
+                or source.session_end is None
+                or not source.session_start <= ref.session <= source.session_end
+                or verified is None
+                or verified < ref.closes_at
+                or ref.retrieved_at < ref.closes_at
+                or proven > self.as_of
+            ):
+                raise ValueError("Unproven retained input")
+        return references
 
     @property
     def state(self) -> State:
@@ -310,6 +404,14 @@ class PullbackObservation(Contract):
         return hashlib.sha256(self.semantic_bytes()).hexdigest()
 
 
+def _trend_provenance(provenance: RollingPriceProvenance) -> InputProvenance:
+    return InputProvenance(
+        snapshot_sha256=provenance.snapshot_sha256,
+        volume_adjustment="unverified",
+        publications=provenance.publications,
+    )
+
+
 def observe_pullback(
     snapshot: SnapshotReference,
     series: PriorLevelSeries,
@@ -326,6 +428,18 @@ def observe_pullback(
     calculated_at = TypeAdapter(AwareDatetime).validate_python(calculated_at)
     if assessed_session < candidate_session:
         raise ValueError("Assessment cannot precede candidate")
+    schedule = calendar.schedule(
+        snapshot.metadata.market,
+        snapshot.metadata.instrument.venue,
+        candidate_session,
+        assessed_session,
+    )
+    if (
+        not schedule
+        or schedule[0].session != candidate_session
+        or schedule[-1].session != assessed_session
+    ):
+        raise ValueError("Candidate and assessment must be exchange sessions")
     with localcontext(_decimal_context()):
         zone = observe_prior_levels(
             snapshot,
@@ -336,11 +450,7 @@ def observe_pullback(
             as_of=as_of,
             calculated_at=calculated_at,
         ).trailing_extrema
-        trend_provenance = InputProvenance(
-            snapshot_sha256=provenance.snapshot_sha256,
-            volume_adjustment="unverified",
-            publications=provenance.publications,
-        )
+        trend_provenance = _trend_provenance(provenance)
 
         def session_evidence(day):
             schedule = calendar.schedule(
@@ -382,15 +492,6 @@ def observe_pullback(
         steps = []
         events = _derive(prior, zone, steps, candidate_session)
         if not events:
-            schedule = calendar.schedule(
-                series.market, series.instrument.venue, candidate_session, assessed_session
-            )
-            if (
-                not schedule
-                or schedule[0].session != candidate_session
-                or schedule[-1].session != assessed_session
-            ):
-                raise ValueError("Candidate and assessment must be exchange sessions")
             for session in schedule[:3]:
                 steps.append(session_evidence(session.session))
                 events = _derive(prior, zone, steps, candidate_session)

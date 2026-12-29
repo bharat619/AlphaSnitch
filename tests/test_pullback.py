@@ -1,7 +1,9 @@
+import json
 from datetime import timedelta
 from decimal import Decimal, localcontext
 
 import pytest
+from pydantic import ValidationError
 
 from stock_analyser.fixtures import FixtureSessionCalendar
 from stock_analyser.indicator_example import example_inputs, freeze_example
@@ -252,6 +254,10 @@ def test_required_session_failures(tmp_path, mutation):
         kwargs["publication_sessions"] = data[2].sessions[:201]
     result = assess(tmp_path, data, 201, **kwargs)
     assert result.state == "INSUFFICIENT_EVIDENCE"
+    restored = PullbackObservation.model_validate_json(result.model_dump_json())
+    assert (
+        replay_pullback(restored, data[2], calculated_at=result.as_of).identity == result.identity
+    )
     if mutation != "duplicate":
         assert result.transitions[0].state == "WAITING_CONFIRMATION"
     else:
@@ -260,8 +266,6 @@ def test_required_session_failures(tmp_path, mutation):
 
 def test_correction_and_tampering(tmp_path):
     from pathlib import Path
-
-    from pydantic import ValidationError
 
     data = fixture()
     original = assess(tmp_path / "original", data, 201)
@@ -369,3 +373,85 @@ def test_independent_touch_candidates(tmp_path):
     assert second.state == "WAITING_CONFIRMATION"
     assert first.steps[0].bar.high == 302
     assert second.steps[0].bar.high == 304
+
+
+@pytest.mark.parametrize("prior", ["failed", "unavailable"])
+def test_closed_dates_rejected_before_prerequisite_exit(tmp_path, prior):
+    data = fixture()
+    if prior == "failed":
+        data[3][199].update(close="270", low="269")
+    else:
+        data[3][199]["close"] = "bad"
+    result = assess(tmp_path, data, 201)
+    holiday = result.candidate_session + timedelta(days=1)
+    for candidate, assessment in (
+        (result.candidate_session, holiday),
+        (holiday, result.assessed_session),
+    ):
+        with pytest.raises(ValueError, match="exchange sessions"):
+            observe_pullback(
+                result.snapshot,
+                result.series,
+                result.provenance,
+                data[2],
+                candidate,
+                assessment,
+                as_of=result.as_of,
+                calculated_at=result.as_of,
+            )
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_retained_trend_integrity(tmp_path, blocked):
+    data = fixture()
+    if blocked:
+        data[3][201]["close"] = "bad"
+    result = assess(tmp_path, data, 201)
+    assert result.state == ("INSUFFICIENT_EVIDENCE" if blocked else "CONFIRMED")
+    restored = PullbackObservation.model_validate_json(result.model_dump_json())
+    assert (
+        replay_pullback(restored, data[2], calculated_at=result.as_of).identity == result.identity
+    )
+
+    def reject(change):
+        payload = result.model_dump(mode="json")
+        change(payload["steps"][-1])
+        with pytest.raises(ValidationError):
+            PullbackObservation.model_validate_json(json.dumps(payload))
+
+    def slow(step):
+        return step["trend"]["observations"][1]
+
+    if not blocked:
+        reject(lambda step: slow(step).update(assessment_close="1"))
+        reject(lambda step: step["bar"].update(session=result.candidate_session.isoformat()))
+    reject(lambda step: slow(step)["contributors"][-1].update(source_row=-7))
+    reject(lambda step: slow(step)["contributors"][-1].update(row_sha256="0" * 64))
+    reject(lambda step: slow(step)["contributors"][0].update(source_row=1))
+    reject(lambda step: slow(step).update(available_at=step["closes_at"]))
+    reject(lambda step: step.update(closes_at=result.as_of.isoformat()))
+
+    def change_provider(step):
+        for observation in step["trend"]["observations"]:
+            observation["provider"] = "absent"
+
+    reject(change_provider)
+    reject(lambda step: slow(step).update(price_basis="raw"))
+    reject(lambda step: slow(step).update(provenance_sha256="0" * 64))
+    reject(lambda step: slow(step)["contributors"][-1].update(first_proven_at=step["closes_at"]))
+    reject(lambda step: slow(step)["contributors"][-1].update(session="1900-01-01"))
+    reject(lambda step: slow(step).update(prior_sessions=[]))
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_archive_requires_intermediate_session(tmp_path, blocked):
+    data = fixture()
+    data[3][201].update(close="302", high="310", low="280")
+    data[3][202].update(open="302", close="bad" if blocked else "303")
+    result = assess(tmp_path, data, 202)
+    assert result.state == ("INSUFFICIENT_EVIDENCE" if blocked else "CONFIRMED")
+    payload = result.model_dump(mode="json")
+    del payload["steps"][1]
+    del payload["transitions"][1]
+    with pytest.raises(ValidationError):
+        PullbackObservation.model_validate_json(json.dumps(payload))
