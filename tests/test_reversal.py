@@ -202,7 +202,8 @@ def test_scientific_decimal_context(tmp_path, sequence):
         assert_replay(original, calendar)
 
 
-def test_pre_1990_floor(tmp_path, sequence):
+def test_pre_1990_floor(tmp_path, sequence, monkeypatch):
+    from stock_analyser.calendars import CutoffPolicy
     from stock_analyser.fixtures import FixtureSessionCalendar
 
     market, instrument, calendar, rows = sequence
@@ -225,8 +226,16 @@ def test_pre_1990_floor(tmp_path, sequence):
     for row, session in zip(rows, sessions, strict=False):
         row.update(session=session.session.isoformat(), timestamp=session.closes_at.isoformat())
     sequence = market, instrument, calendar, rows
-    result = assess(tmp_path / "full", sequence, 5, earliest_session=sessions[0].session)
-    shifted = assess(tmp_path / "shifted", sequence, 5, earliest_session=sessions[1].session)
+
+    def with_floor(name, floor):
+        monkeypatch.setattr(
+            "stock_analyser.indicator_example.CutoffPolicy",
+            lambda **options: CutoffPolicy(earliest_session=floor, **options),
+        )
+        return assess(tmp_path / name, sequence, 5)
+
+    result = with_floor("full", sessions[0].session)
+    shifted = with_floor("shifted", sessions[1].session)
     assert result.decision.status == "CONFIRMED"
     assert shifted.decision.status == "UNAVAILABLE"
     assert "INSUFFICIENT_HISTORY" in shifted.reasons
@@ -345,3 +354,51 @@ def test_restore_rejects_changed_event(tmp_path, sequence):
     payload["decision"]["threshold"] = "11.01"
     with pytest.raises(ValidationError):
         ReversalObservation.model_validate(payload)
+
+
+def test_terminal_through_close_without_later_prices(tmp_path, sequence):
+    from pydantic import ValidationError
+
+    calendar = sequence[2]
+    confirmed = assess(tmp_path, sequence, 5)
+    later = calendar.sessions[6]
+
+    def through(cutoff):
+        return observe_reversal(
+            confirmed.snapshot,
+            confirmed.series,
+            confirmed.provenance,
+            calendar,
+            confirmed.origin_session,
+            later.session,
+            confirmed.direction,
+            as_of=cutoff,
+            calculated_at=cutoff,
+        )
+
+    open_session = through(later.closes_at - timedelta(seconds=1))
+    assert open_session.decision.status == "UNAVAILABLE"
+    assert "SESSION_INCOMPLETE" in open_session.reasons
+    assert_replay(open_session, calendar)
+    completed = through(later.closes_at)
+    assert completed.decision == confirmed.decision
+    assert completed.bars == confirmed.bars
+    assert completed.through_close == later.closes_at
+    assert_replay(completed, calendar)
+
+    payload = confirmed.model_dump(mode="json")
+    payload["through_session"] = later.session.isoformat()
+    with pytest.raises(ValidationError, match="through-session"):
+        ReversalObservation.model_validate(payload)
+    payload["through_close"] = later.closes_at.isoformat()
+    with pytest.raises(ValidationError, match="through-session"):
+        ReversalObservation.model_validate(payload)
+    payload["as_of"] = payload["calculated_at"] = open_session.as_of.isoformat()
+    with pytest.raises(ValidationError, match="through-session"):
+        ReversalObservation.model_validate(payload)
+    payload = completed.model_dump(mode="json")
+    payload["through_close"] = (later.closes_at - timedelta(minutes=1)).isoformat()
+    with pytest.raises(ValueError, match="authenticated evidence replay"):
+        replay_reversal(
+            ReversalObservation.model_validate(payload), calendar, calculated_at=completed.as_of
+        )

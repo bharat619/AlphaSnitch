@@ -4,6 +4,7 @@ import hashlib
 from datetime import date, datetime
 from decimal import localcontext
 from typing import Literal, Self
+from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, TypeAdapter, model_serializer, model_validator
 
@@ -126,6 +127,7 @@ class ReversalObservation(Contract):
     direction: Direction
     origin_session: date
     through_session: date
+    through_close: AwareDatetime | None
     as_of: AwareDatetime
     calculated_at: AwareDatetime
     window_sessions: tuple[date, ...]
@@ -158,6 +160,13 @@ class ReversalObservation(Contract):
             ):
                 raise ValueError("Unavailable reversal requires reasons and no decision evidence")
             return self
+        market_zone = ZoneInfo(self.series.market.timezone)
+        if (
+            self.through_close is None
+            or self.through_close > self.as_of
+            or self.through_close.astimezone(market_zone).date() != self.through_session
+        ):
+            raise ValueError("Invalid reversal through-session close")
         if (
             self.reasons
             or len(self.bars) != self.specification.history_requirement.required_bars
@@ -176,6 +185,11 @@ class ReversalObservation(Contract):
             or self.calendar_data_version != self.series.calendar_data_version
         ):
             raise ValueError("Incompatible reversal evidence")
+        if (
+            self.window_sessions[-1] == self.through_session
+            and self.contributors[-1].closes_at != self.through_close
+        ):
+            raise ValueError("Reversal through-session close differs from contributing bar")
         publications = {proof.session: proof for proof in self.provenance.publications}
         sources = {
             (source.sha256, source.retrieved_at): source
@@ -244,6 +258,7 @@ def observe_reversal(
     spec = ReversalSpec()
     labels = contributors = bars = ()
     version = "unsupported"
+    through_close = None
     decision = ReversalDecision(status="UNAVAILABLE", reason="REQUIRED_EVIDENCE_UNAVAILABLE")
     if origin_session > through_session:
         raise ValueError("Origin must precede or equal through-session")
@@ -260,7 +275,8 @@ def observe_reversal(
             or days != tuple(sorted(set(days)))
         ):
             raise ValueError("Origin and through-session must be expected sessions")
-        if sessions[-1].closes_at > as_of:
+        through_close = sessions[-1].closes_at
+        if through_close > as_of:
             reasons.append("SESSION_INCOMPLETE")
     except (ValueError, KeyError, OverflowError):
         reasons.append("UNSUPPORTED_CALENDAR")
@@ -308,6 +324,7 @@ def observe_reversal(
         direction=direction,
         origin_session=origin_session,
         through_session=through_session,
+        through_close=through_close,
         as_of=as_of,
         calculated_at=calculated_at,
         window_sessions=labels,
