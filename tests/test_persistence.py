@@ -3663,3 +3663,43 @@ def test_breakout_report_replays_offline_and_preserves_ledger_history(database, 
         )
     with pytest.raises(ValueError, match="content identity mismatch"):
         service.replay(ids["due"])
+
+
+def test_causal_reversal_does_not_change_ledger_or_report(database, tmp_path):
+    from test_reversal import assess, reversal_sequence
+
+    from stock_analyser.breakout_report import BreakoutReportService
+    from stock_analyser.breakout_report_example import example_reports
+    from stock_analyser.ledger import TradeConfirmation, portfolio_state, record_execution
+
+    database.initialize()
+    # Use the same explicit synthetic price trajectory as the standalone contract tests.
+    data = reversal_sequence()
+    instrument = data[1]
+    empty = portfolio_state(database)
+    assert assess(tmp_path / "empty", data, 5).decision.status == "CONFIRMED"
+    assert portfolio_state(database) == empty
+    with database.write() as repo:
+        repo.put_security(Security(security_id=instrument.security_id, name=instrument.symbol))
+        repo.put_instrument(instrument)
+    record_execution(
+        database,
+        TradeConfirmation(
+            instrument_id=instrument.instrument_id,
+            venue=instrument.venue,
+            side="BUY",
+            quantity="2",
+            price="10",
+            currency=instrument.quote_currency,
+            executed_at=datetime(2026, 10, 1, tzinfo=UTC),
+            idempotency_key="causal-reversal-existing-position",
+        ),
+    )
+    held = portfolio_state(database)
+    assert held[0][0].quantity == 2
+    assert assess(tmp_path / "held", data, 5).decision.status == "CONFIRMED"
+    service = BreakoutReportService(database)
+    for name, report_id in example_reports(tmp_path / "reports", service):
+        report = service.replay(report_id)
+        assert report.results.recommendation_status == "NOT_EVALUATED", name
+    assert portfolio_state(database) == held
